@@ -41,6 +41,8 @@ struct PlayerData {
     bool      is_dead     = false;
     bool      is_extracted = false;
     float     last_seen  = 0;
+    float     last_pawn_search = 0;
+    float     last_mesh_search = 0;
     std::wstring name;
     std::unordered_map<int, Vec3> bones;
 };
@@ -103,6 +105,7 @@ private:
     // Per-frame
     void UpdateCamera();
     void UpdatePositions();
+    Vec3 ReadPosition(uintptr_t component);
     void UpdateBones(PlayerData& p);
     void UpdateVitals();
     void UpdateEquipment();

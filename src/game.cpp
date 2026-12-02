@@ -268,6 +268,7 @@ void GameReader::ScanPlayers() {
     }
 
     players.clear();
+    players.reserve(persistent_players.size());
     for (auto& kv : persistent_players)
         players.push_back(kv.second);
 }
@@ -341,6 +342,7 @@ void GameReader::RefreshPlayers() {
     }
 
     players.clear();
+    players.reserve(persistent_players.size());
     for (auto& kv : persistent_players)
         players.push_back(kv.second);
 }
@@ -348,11 +350,14 @@ void GameReader::RefreshPlayers() {
 // ── Full scan ──
 
 void GameReader::FullScan() {
+    last_full_scan = Now();
     FindGISC();
     WalkChain();
     if (!IsUObject(local_pc)) {
         players.clear();
         persistent_players.clear();
+        mesh_cache.clear();
+        tea_key_cache.clear();
         camera_ok = false;
         return;
     }
@@ -360,15 +365,37 @@ void GameReader::FullScan() {
     if (!gs) {
         players.clear();
         persistent_players.clear();
+        mesh_cache.clear();
+        tea_key_cache.clear();
         camera_ok = false;
         return;
     }
     ScanPlayers();
     ScanMeshesGObjects();
+
+    std::set<uintptr_t> live_pawns, live_meshes;
+    for (auto& kv : persistent_players) {
+        if (kv.second.pawn) live_pawns.insert(kv.second.pawn);
+        if (kv.second.stale_pawn) live_pawns.insert(kv.second.stale_pawn);
+        if (kv.second.mesh) live_meshes.insert(kv.second.mesh);
+        if (kv.second.stale_mesh) live_meshes.insert(kv.second.stale_mesh);
+    }
+    for (auto it = mesh_cache.begin(); it != mesh_cache.end(); ) {
+        if (!live_pawns.count(it->first))
+            it = mesh_cache.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = tea_key_cache.begin(); it != tea_key_cache.end(); ) {
+        if (!live_meshes.count(it->first))
+            it = tea_key_cache.erase(it);
+        else
+            ++it;
+    }
+
     FindCameraManager();
     UpdateVitals();
     UpdateEquipment();
-    last_full_scan = Now();
     last_vitals = Now();
     last_equip = Now();
 }
@@ -462,7 +489,7 @@ void GameReader::UpdateCamera() {
 
 // ── Positions (direct read from mesh CTW, TEA-encrypted) ──
 
-static Vec3 ReadPosition(uintptr_t component, uintptr_t base_addr, GameReader* self) {
+Vec3 GameReader::ReadPosition(uintptr_t component) {
     uint8_t desc[4];
     if (!ReadBytes(component + off::WORLD_DESCRIPTOR, desc, 4)) return {};
     bool encrypted = desc[3] & 1;
@@ -479,7 +506,7 @@ static Vec3 ReadPosition(uintptr_t component, uintptr_t base_addr, GameReader* s
     if (encrypted) {
         uint64_t key = 0;
         for (int attempt = 0; attempt < 3 && !key; attempt++)
-            key = self->DeriveTeaKey(desc);
+            key = DeriveTeaKey(desc);
         if (!key) return {};
         uint8_t block[8];
         memcpy(block, ctw + 16, 8);
@@ -514,12 +541,12 @@ void GameReader::UpdatePositions() {
         Vec3 pos = {};
 
         if (use_mesh)
-            pos = ReadPosition(use_mesh, base, this);
+            pos = ReadPosition(use_mesh);
 
         if (pos.x == 0 && pos.y == 0 && pos.z == 0) {
             uintptr_t comp = R64(use_pawn + off::PAWN_CAPSULE);
             if (IsValid(comp))
-                pos = ReadPosition(comp, base, this);
+                pos = ReadPosition(comp);
         }
 
         if (pos.x != 0 || pos.y != 0 || pos.z != 0)
@@ -785,28 +812,67 @@ void GameReader::UpdateEquipment() {
 
 // ── Per-frame update ──
 
+static double PerfUs() {
+    static LARGE_INTEGER f = {};
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    return (double)t.QuadPart / (double)f.QuadPart * 1000000.0;
+}
+
+static struct {
+    double scan, cam, pos, bones, vitals, equip, writeback, total;
+    int bone_players, bone_skipped;
+    int frames;
+} g_perf = {};
+
 void GameReader::Update() {
     float now = Now();
+    double t0 = PerfUs();
 
-    if (!gs || !IsUObject(gs) || now - last_full_scan > 10.0f) {
+    double t_scan_start = PerfUs();
+    float scan_interval = (gs && IsUObject(gs)) ? 10.0f : 2.0f;
+    if (now - last_full_scan > scan_interval) {
         FullScan();
         if (!gs || !IsUObject(local_pc)) return;
+    } else if (!gs || !IsUObject(gs)) {
+        return;
     } else {
         WalkChain();
         RefreshPlayers();
     }
+    g_perf.scan += PerfUs() - t_scan_start;
 
+    double t_cam = PerfUs();
     UpdateCamera();
+    g_perf.cam += PerfUs() - t_cam;
+
+    double t_pos = PerfUs();
     UpdatePositions();
+    g_perf.pos += PerfUs() - t_pos;
 
-    for (auto& p : players)
-        if (!p.is_local && (p.mesh || p.stale_mesh)) UpdateBones(p);
+    double t_bones = PerfUs();
+    int bp = 0, bs = 0;
+    for (auto& p : players) {
+        if (p.is_local || (!p.mesh && !p.stale_mesh)) { bs++; continue; }
+        UpdateBones(p);
+        bp++;
+    }
+    g_perf.bones += PerfUs() - t_bones;
+    g_perf.bone_players += bp;
+    g_perf.bone_skipped += bs;
 
+    double t_vit = PerfUs();
     UpdateVitals();
+    g_perf.vitals += PerfUs() - t_vit;
+
+    double t_eq = PerfUs();
     if (now - last_equip > 3.0f) {
         UpdateEquipment();
         last_equip = now;
     }
+    g_perf.equip += PerfUs() - t_eq;
+
+    double t_wb = PerfUs();
 
     for (auto& p : players) {
         if (p.is_local) {
@@ -850,5 +916,19 @@ void GameReader::Update() {
             local_team = p.team;
             break;
         }
+    }
+
+    g_perf.writeback += PerfUs() - t_wb;
+    g_perf.total += PerfUs() - t0;
+    g_perf.frames++;
+
+    if (g_perf.frames >= 120) {
+        int n = g_perf.frames;
+        Log("PERF [%d frames] total=%.0fus scan=%.0fus cam=%.0fus pos=%.0fus bones=%.0fus(n=%d skip=%d) vit=%.0fus eq=%.0fus wb=%.0fus players=%d",
+            n, g_perf.total/n, g_perf.scan/n, g_perf.cam/n, g_perf.pos/n,
+            g_perf.bones/n, g_perf.bone_players/n, g_perf.bone_skipped/n,
+            g_perf.vitals/n, g_perf.equip/n, g_perf.writeback/n,
+            (int)players.size());
+        memset(&g_perf, 0, sizeof(g_perf));
     }
 }

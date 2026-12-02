@@ -259,14 +259,38 @@ static void RenderFrameD3D12(IDXGISwapChain* pSwapChain) {
 
     g_rt = g_overlayRT;
     g_menu.HandleInput();
+
+    static LARGE_INTEGER pf = {};
+    if (!pf.QuadPart) QueryPerformanceFrequency(&pf);
+    LARGE_INTEGER pt0, pt1, pt2, pt3;
+    QueryPerformanceCounter(&pt0);
     g_game.Update();
+    QueryPerformanceCounter(&pt1);
     g_aimbot.Update(g_game);
     if (g_esp) g_esp->Render(g_game, g_aimbot);
+    QueryPerformanceCounter(&pt2);
     g_menu.Render(g_overlayRT);
     g_rt = nullptr;
 
     HRESULT hr = g_overlayRT->EndDraw();
     g_overlaySC->Present(0, 0);
+    QueryPerformanceCounter(&pt3);
+
+    {
+        static double acc_update = 0, acc_render = 0, acc_present = 0;
+        static int acc_n = 0;
+        acc_update  += (double)(pt1.QuadPart - pt0.QuadPart) / pf.QuadPart * 1000.0;
+        acc_render  += (double)(pt2.QuadPart - pt1.QuadPart) / pf.QuadPart * 1000.0;
+        acc_present += (double)(pt3.QuadPart - pt2.QuadPart) / pf.QuadPart * 1000.0;
+        acc_n++;
+        if (acc_n >= 120) {
+            Log("HOOK [%d frames] update=%.2fms render=%.2fms present=%.2fms total=%.2fms",
+                acc_n, acc_update/acc_n, acc_render/acc_n, acc_present/acc_n,
+                (acc_update + acc_render + acc_present)/acc_n);
+            acc_update = acc_render = acc_present = 0;
+            acc_n = 0;
+        }
+    }
 
     if (diag) {
         int drawable = 0, dead = 0, zeroPos = 0;
@@ -350,7 +374,21 @@ static bool g_initDone = false;
 
 static HRESULT SafeD2D1Create(ID2D1Factory** ppFactory) {
     __try {
-        return D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, ppFactory);
+        HMODULE hD2D1 = GetModuleHandleA("d2d1.dll");
+        if (!hD2D1) hD2D1 = LoadLibraryA("d2d1.dll");
+        if (!hD2D1) {
+            Log("d2d1.dll: LoadLibrary failed err=%d", GetLastError());
+            return E_FAIL;
+        }
+        typedef HRESULT (WINAPI *PFN_D2D1CreateFactory)(
+            D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**);
+        auto pfn = (PFN_D2D1CreateFactory)GetProcAddress(hD2D1, "D2D1CreateFactory");
+        if (!pfn) {
+            Log("d2d1.dll: GetProcAddress failed");
+            return E_FAIL;
+        }
+        return pfn(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    __uuidof(ID2D1Factory), nullptr, (void**)ppFactory);
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         Log("D2D1CreateFactory EXCEPTION 0x%08X", GetExceptionCode());
         return E_FAIL;
@@ -359,7 +397,20 @@ static HRESULT SafeD2D1Create(ID2D1Factory** ppFactory) {
 
 static HRESULT SafeDWriteCreate(IDWriteFactory** ppFactory) {
     __try {
-        return DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+        HMODULE hDW = GetModuleHandleA("DWrite.dll");
+        if (!hDW) hDW = LoadLibraryA("DWrite.dll");
+        if (!hDW) {
+            Log("DWrite.dll: LoadLibrary failed err=%d", GetLastError());
+            return E_FAIL;
+        }
+        typedef HRESULT (WINAPI *PFN_DWriteCreateFactory)(
+            DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
+        auto pfn = (PFN_DWriteCreateFactory)GetProcAddress(hDW, "DWriteCreateFactory");
+        if (!pfn) {
+            Log("DWrite.dll: GetProcAddress failed");
+            return E_FAIL;
+        }
+        return pfn(DWRITE_FACTORY_TYPE_SHARED,
                     __uuidof(IDWriteFactory),
                     reinterpret_cast<IUnknown**>(ppFactory));
     } __except(EXCEPTION_EXECUTE_HANDLER) {
