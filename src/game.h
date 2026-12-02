@@ -60,13 +60,13 @@ public:
     int   local_team  = -1;
 
     std::vector<PlayerData> players;
+    uintptr_t local_pc   = 0;
 
 private:
     uintptr_t base       = 0;
     uintptr_t pool       = 0;
     uintptr_t gisc       = 0;
     uintptr_t gs         = 0;
-    uintptr_t local_pc   = 0;
     uintptr_t local_ps   = 0;
     uintptr_t local_pawn = 0;
     uintptr_t cam_mgr    = 0;

@@ -4,6 +4,7 @@
 #include "esp.h"
 #include "menu.h"
 #include "game.h"
+#include "aimbot.h"
 #include "log.h"
 
 #include <d3d12.h>
@@ -31,6 +32,7 @@ static bool                g_ready       = false;
 static GameReader          g_game;
 static ESPRenderer*        g_esp         = nullptr;
 static MenuRenderer        g_menu;
+static Aimbot              g_aimbot;
 
 // ── Hook state ──
 
@@ -69,6 +71,7 @@ IDWriteFactory*    GetDWriteFactory() { return g_dwFactory; }
 float GetScreenW() { return g_screenW; }
 float GetScreenH() { return g_screenH; }
 bool  HookReady()  { return g_ready; }
+Aimbot* GetAimbot() { return &g_aimbot; }
 
 // ── Overlay window init (for D3D12 games) ──
 
@@ -257,7 +260,8 @@ static void RenderFrameD3D12(IDXGISwapChain* pSwapChain) {
     g_rt = g_overlayRT;
     g_menu.HandleInput();
     g_game.Update();
-    if (g_esp) g_esp->Render(g_game);
+    g_aimbot.Update(g_game);
+    if (g_esp) g_esp->Render(g_game, g_aimbot);
     g_menu.Render(g_overlayRT);
     g_rt = nullptr;
 
@@ -318,8 +322,9 @@ static void RenderFrameD3D11(IDXGISwapChain* pSwapChain) {
     g_rt->BeginDraw();
     g_menu.HandleInput();
     g_game.Update();
+    g_aimbot.Update(g_game);
     int playerCount = (int)g_game.players.size();
-    if (g_esp) g_esp->Render(g_game);
+    if (g_esp) g_esp->Render(g_game, g_aimbot);
     g_menu.Render(g_rt);
     hr = g_rt->EndDraw();
 

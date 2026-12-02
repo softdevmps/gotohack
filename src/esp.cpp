@@ -425,13 +425,32 @@ void ESPRenderer::DrawRadar(const GameReader& game) {
 
 // ── Main render ──
 
-void ESPRenderer::Render(const GameReader& game) {
+void ESPRenderer::Render(const GameReader& game, const Aimbot& aim) {
     ID2D1RenderTarget* rt = GetRenderTarget();
     if (!rt || !game.camera_ok) return;
 
     BindRT(rt);
     float sw = GetScreenW(), sh = GetScreenH();
     ViewVectors vv = MakeViewVectors(game.cam_rot.pitch, game.cam_rot.yaw, game.cam_rot.roll);
+    constexpr float D2R = 3.14159265358979f / 180.0f;
+
+    if (aim.config.enabled && aim.config.showFovCircle) {
+        float radius = tanf(aim.config.fov * D2R) * (sw * 0.5f) / tanf(game.fov * D2R * 0.5f);
+        if (radius > 1.0f && radius < sw) {
+            auto fovBr = GetBrush(0xFFFFFF, 0.15f);
+            if (fovBr) m_rt->DrawEllipse({{sw * 0.5f, sh * 0.5f}, radius, radius}, fovBr, 1.0f);
+        }
+    }
+
+    if (aim.HasTarget()) {
+        Vec2 tp;
+        if (WorldToScreen(aim.TargetHead(), game.cam_pos, vv, game.fov, sw, sh, tp)) {
+            auto aimDot = GetBrush(0xFF4455, 0.9f);
+            if (aimDot) m_rt->FillEllipse({{tp.x, tp.y}, 4.0f, 4.0f}, aimDot);
+            auto aimRing = GetBrush(0xFF4455, 0.4f);
+            if (aimRing) m_rt->DrawEllipse({{tp.x, tp.y}, 8.0f, 8.0f}, aimRing, 1.5f);
+        }
+    }
 
     for (auto& p : game.players) {
         if (p.is_local) continue;

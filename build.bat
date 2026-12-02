@@ -36,7 +36,7 @@ echo [*] Usando: %VCVARS%
 call "%VCVARS%" x64 >nul 2>&1
 
 rem --- Build ---
-set SRC=src\dllmain.cpp src\game.cpp src\hook.cpp src\esp.cpp src\menu.cpp
+set SRC=src\dllmain.cpp src\game.cpp src\hook.cpp src\esp.cpp src\menu.cpp src\aimbot.cpp
 set INC=/Isrc
 set LIBS=d3d11.lib d3d12.lib dxgi.lib d2d1.lib dwrite.lib dwmapi.lib dcomp.lib user32.lib ole32.lib
 set OUT=esp_inject.dll
