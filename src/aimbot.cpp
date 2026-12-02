@@ -19,7 +19,7 @@ static float AngleDist(Rot3 cam, Vec3 camPos, Vec3 target) {
 
 void Aimbot::ResetLock() {
     m_lockedPawn = 0;
-    m_hasSmoothPos = false;
+    m_hasLastAng = false;
     m_hasTarget = false;
     m_targetHead = {};
 }
@@ -97,7 +97,7 @@ bool Aimbot::SelectTarget(GameReader& game) {
 
     if (bestPawn != m_lockedPawn) {
         m_lockedPawn = bestPawn;
-        m_hasSmoothPos = false;
+        m_hasLastAng = false;
     }
 
     m_hasTarget = true;
@@ -111,21 +111,7 @@ void Aimbot::ApplyAim(GameReader& game) {
 
     uintptr_t rotAddr = game.local_pc + off::PC_ROTATION;
 
-    Vec3 aimHead = m_targetHead;
-    if (config.smooth > 1.5f) {
-        float posAlpha = 1.0f / config.smooth;
-        if (!m_hasSmoothPos) {
-            m_smoothHead = m_targetHead;
-            m_hasSmoothPos = true;
-        } else {
-            m_smoothHead.x += (m_targetHead.x - m_smoothHead.x) * posAlpha;
-            m_smoothHead.y += (m_targetHead.y - m_smoothHead.y) * posAlpha;
-            m_smoothHead.z += (m_targetHead.z - m_smoothHead.z) * posAlpha;
-        }
-        aimHead = m_smoothHead;
-    }
-
-    Vec3 d = aimHead - game.cam_pos;
+    Vec3 d = m_targetHead - game.cam_pos;
     float planar = sqrtf(d.x * d.x + d.y * d.y);
     if (planar < 0.001f) return;
 
@@ -133,29 +119,36 @@ void Aimbot::ApplyAim(GameReader& game) {
     float targetYaw   = atan2f(d.y, d.x) * (180.0f / 3.14159265f);
     if (targetPitch < -89.0f || targetPitch > 89.0f) return;
 
+    if (!m_hasLastAng) {
+        m_lastPitch = game.cam_rot.pitch;
+        m_lastYaw   = game.cam_rot.yaw;
+        m_hasLastAng = true;
+    }
+
     float newP, newY;
 
-    if (config.smooth <= 1.5f) {
+    if (config.smooth <= 1.0f) {
         newP = targetPitch;
         newY = targetYaw;
     } else {
-        float curRot[3] = {};
-        __try {
-            memcpy(curRot, (void*)rotAddr, 12);
-        } __except(EXCEPTION_EXECUTE_HANDLER) { return; }
-
         float rate = 1.0f / config.smooth;
-        float errP = NormAngle(targetPitch - curRot[0]);
-        float errY = NormAngle(targetYaw   - curRot[1]);
+        float errP = NormAngle(targetPitch - m_lastPitch);
+        float errY = NormAngle(targetYaw   - m_lastYaw);
 
-        if (sqrtf(errP * errP + errY * errY) < 0.01f) return;
-
-        newP = curRot[0] + errP * rate;
-        newY = curRot[1] + errY * rate;
+        if (sqrtf(errP * errP + errY * errY) < 0.05f) {
+            newP = targetPitch;
+            newY = targetYaw;
+        } else {
+            newP = m_lastPitch + errP * rate;
+            newY = m_lastYaw   + errY * rate;
+        }
     }
 
     newP = fmaxf(-89.0f, fminf(89.0f, newP));
     newY = NormAngle(newY);
+
+    m_lastPitch = newP;
+    m_lastYaw   = newY;
 
     __try {
         volatile float* rot = (volatile float*)rotAddr;
@@ -170,6 +163,7 @@ void Aimbot::Update(GameReader& game) {
         if (m_lockedPawn) ResetLock();
         m_toggled = false;
         m_prevKeyDown = false;
+        m_hasLastAng = false;
         return;
     }
     if (SelectTarget(game))

@@ -25,8 +25,9 @@ private:
     Vec3  m_targetHead   = {};
     uintptr_t m_lockedPawn = 0;
 
-    Vec3  m_smoothHead   = {};
-    bool  m_hasSmoothPos = false;
+    float m_lastPitch    = 0;
+    float m_lastYaw      = 0;
+    bool  m_hasLastAng   = false;
 
     bool  m_toggled      = false;
     bool  m_prevKeyDown  = false;
