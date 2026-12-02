@@ -1,0 +1,16 @@
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.log
+*.ini
+build/
+dist/
+__pycache__/
+*.spec
+esp_inject.dll
+*.dll.bak*
+*.exe.old
+inject_output.log
+driver_output.log
