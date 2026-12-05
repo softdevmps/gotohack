@@ -1,0 +1,7 @@
+#define IDR_ESP_DLL    101
+#define IDR_KDMAPPER   102
+#define IDR_VMREAD     103
+
+IDR_ESP_DLL  RCDATA "esp_inject.dll"
+IDR_KDMAPPER RCDATA "driver\\kdmapper.exe"
+IDR_VMREAD   RCDATA "driver\\vmread.sys"

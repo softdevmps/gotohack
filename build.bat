@@ -42,7 +42,7 @@ set LIBS=d3d11.lib d3d12.lib dxgi.lib d2d1.lib dwrite.lib user32.lib ole32.lib
 set OUT=esp_inject.dll
 
 echo [*] Building injectable ESP...
-cl /nologo /LD /EHa /O2 /std:c++17 /DUNICODE /D_UNICODE %INC% %SRC% /Fe:%OUT% /link %LIBS%
+cl /nologo /LD /MD /EHa /O2 /std:c++17 /DUNICODE /D_UNICODE %INC% %SRC% /Fe:%OUT% /link %LIBS%
 
 if %errorlevel% == 0 (
     echo [+] Build OK: %OUT%

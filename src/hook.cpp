@@ -25,10 +25,11 @@ static float               g_screenW     = 0;
 static float               g_screenH     = 0;
 static bool                g_ready       = false;
 
-static GameReader          g_game;
+static GameReader*         g_game        = nullptr;
 static ESPRenderer*        g_esp         = nullptr;
-static MenuRenderer        g_menu;
-static Aimbot              g_aimbot;
+static MenuRenderer*       g_menu        = nullptr;
+static Aimbot*             g_aimbot      = nullptr;
+static bool                g_objectsInit = false;
 
 // ── Hook state ──
 
@@ -62,7 +63,17 @@ IDWriteFactory*    GetDWriteFactory() { return g_dwFactory; }
 float GetScreenW() { return g_screenW; }
 float GetScreenH() { return g_screenH; }
 bool  HookReady()  { return g_ready; }
-Aimbot* GetAimbot() { return &g_aimbot; }
+Aimbot* GetAimbot() { return g_aimbot; }
+
+static void EnsureObjectsInit() {
+    if (g_objectsInit) return;
+    g_objectsInit = true;
+    if (!g_game)   g_game   = new GameReader();
+    if (!g_menu)   g_menu   = new MenuRenderer();
+    if (!g_aimbot) g_aimbot = new Aimbot();
+    g_game->Init();
+    g_game->FullScan();
+}
 
 // ── Overlay window init (for D3D12 games) ──
 
@@ -184,11 +195,11 @@ static void RenderFrameD3D12(IDXGISwapChain* pSwapChain) {
     g_overlayRT->Clear(D2D1::ColorF(0, 0, 0, 1));
 
     g_rt = g_overlayRT;
-    g_menu.HandleInput();
-    g_game.Update();
-    g_aimbot.Update(g_game);
-    if (g_esp) g_esp->Render(g_game, g_aimbot);
-    g_menu.Render(g_overlayRT);
+    g_menu->HandleInput();
+    g_game->Update();
+    g_aimbot->Update(*g_game);
+    if (g_esp) g_esp->Render(*g_game, *g_aimbot);
+    g_menu->Render(g_overlayRT);
     g_rt = nullptr;
 
     HRESULT hr = g_overlayRT->EndDraw();
@@ -196,18 +207,18 @@ static void RenderFrameD3D12(IDXGISwapChain* pSwapChain) {
 
     if (diag) {
         int drawable = 0, dead = 0, zeroPos = 0;
-        for (auto& p : g_game.players) {
+        for (auto& p : g_game->players) {
             if (p.is_local) continue;
             if (p.is_dead) { dead++; continue; }
             if (p.position.x == 0 && p.position.y == 0 && p.position.z == 0) { zeroPos++; continue; }
             drawable++;
         }
         Log("D3D12: %dx%d total=%d drawable=%d dead=%d zero=%d cam_ok=%d fov=%.1f",
-            (int)g_screenW, (int)g_screenH, (int)g_game.players.size(), drawable, dead, zeroPos,
-            g_game.camera_ok, g_game.fov);
+            (int)g_screenW, (int)g_screenH, (int)g_game->players.size(), drawable, dead, zeroPos,
+            g_game->camera_ok, g_game->fov);
         Log("  cam=(%.0f,%.0f,%.0f) rot=(%.1f,%.1f,%.1f)",
-            g_game.cam_pos.x, g_game.cam_pos.y, g_game.cam_pos.z,
-            g_game.cam_rot.pitch, g_game.cam_rot.yaw, g_game.cam_rot.roll);
+            g_game->cam_pos.x, g_game->cam_pos.y, g_game->cam_pos.z,
+            g_game->cam_rot.pitch, g_game->cam_rot.yaw, g_game->cam_rot.roll);
     }
     diagCount++;
 }
@@ -246,12 +257,12 @@ static void RenderFrameD3D11(IDXGISwapChain* pSwapChain) {
     }
 
     g_rt->BeginDraw();
-    g_menu.HandleInput();
-    g_game.Update();
-    g_aimbot.Update(g_game);
-    int playerCount = (int)g_game.players.size();
-    if (g_esp) g_esp->Render(g_game, g_aimbot);
-    g_menu.Render(g_rt);
+    g_menu->HandleInput();
+    g_game->Update();
+    g_aimbot->Update(*g_game);
+    int playerCount = (int)g_game->players.size();
+    if (g_esp) g_esp->Render(*g_game, *g_aimbot);
+    g_menu->Render(g_rt);
     hr = g_rt->EndDraw();
 
     if (diag) Log("RenderFrame: OK %dx%d players=%d endDraw=0x%08X", (int)g_screenW, (int)g_screenH, playerCount, hr);
@@ -264,6 +275,7 @@ static void RenderFrameD3D11(IDXGISwapChain* pSwapChain) {
 // ── Render frame dispatcher ──
 
 static void RenderFrame(IDXGISwapChain* pSwapChain) {
+    if (!g_game || !g_menu || !g_aimbot) return;
     if (g_isD3D12 && g_overlaySC)
         RenderFrameD3D12(pSwapChain);
     else
@@ -278,9 +290,8 @@ static void InitOnce(IDXGISwapChain* pSwapChain) {
     if (g_initDone) return;
     g_initDone = true;
 
-    Log("InitOnce: starting game reader");
-    g_game.Init();
-    g_game.FullScan();
+    Log("InitOnce: allocating objects");
+    EnsureObjectsInit();
 
     Log("InitOnce: creating D2D1 factory");
     HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2dFactory);
@@ -402,111 +413,136 @@ static bool InstallInlineDetour(void* target, void* detour, PresentFn* original)
 // ── Public API ──
 
 bool HookInit() {
+    WriteStep(50, "HookInit enter");
     Log("HookInit: starting");
 
-    // Try D3D12 first (UE5 games typically use D3D12)
     IDXGIFactory4* factory = nullptr;
+    WriteStep(51, "CreateDXGIFactory1");
     HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&factory);
     if (SUCCEEDED(hr) && factory) {
-        Log("HookInit: got DXGI factory, trying D3D12");
+        WriteStep(52, "D3D12CreateDevice");
 
-        ID3D12Device* d3d12dev = nullptr;
-        hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
-                               __uuidof(ID3D12Device), (void**)&d3d12dev);
-        if (SUCCEEDED(hr) && d3d12dev) {
-            Log("HookInit: D3D12 device created");
+        __try {
+            ID3D12Device* d3d12dev = nullptr;
+            hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
+                                   __uuidof(ID3D12Device), (void**)&d3d12dev);
+            if (SUCCEEDED(hr) && d3d12dev) {
+                WriteStep(53, "D3D12 device OK");
 
-            D3D12_COMMAND_QUEUE_DESC queueDesc = {};
-            queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-            ID3D12CommandQueue* cmdQueue = nullptr;
-            hr = d3d12dev->CreateCommandQueue(&queueDesc, __uuidof(ID3D12CommandQueue), (void**)&cmdQueue);
+                D3D12_COMMAND_QUEUE_DESC queueDesc = {};
+                queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                ID3D12CommandQueue* cmdQueue = nullptr;
+                WriteStep(53, "calling CreateCommandQueue");
+                hr = d3d12dev->CreateCommandQueue(&queueDesc, __uuidof(ID3D12CommandQueue), (void**)&cmdQueue);
 
-            if (SUCCEEDED(hr) && cmdQueue) {
-                WNDCLASSEXW wc = {sizeof(wc), 0, DefWindowProcW, 0, 0,
-                                  GetModuleHandleW(NULL), NULL, NULL, NULL, NULL,
-                                  L"DX12", NULL};
-                RegisterClassExW(&wc);
-                HWND hw = CreateWindowExW(0, L"DX12", L"", WS_OVERLAPPEDWINDOW,
-                                          0, 0, 2, 2, NULL, NULL, wc.hInstance, NULL);
+                if (SUCCEEDED(hr) && cmdQueue) {
+                    WriteStep(54, "CmdQueue OK, creating swap chain");
+                    WNDCLASSEXW wc = {sizeof(wc), 0, DefWindowProcW, 0, 0,
+                                      GetModuleHandleW(NULL), NULL, NULL, NULL, NULL,
+                                      L"DX12", NULL};
+                    RegisterClassExW(&wc);
+                    HWND hw = CreateWindowExW(0, L"DX12", L"", WS_OVERLAPPEDWINDOW,
+                                              0, 0, 2, 2, NULL, NULL, wc.hInstance, NULL);
 
-                DXGI_SWAP_CHAIN_DESC1 scd = {};
-                scd.BufferCount = 2;
-                scd.Width = 2; scd.Height = 2;
-                scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-                scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-                scd.SampleDesc.Count = 1;
+                    DXGI_SWAP_CHAIN_DESC1 scd = {};
+                    scd.BufferCount = 2;
+                    scd.Width = 2; scd.Height = 2;
+                    scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                    scd.SampleDesc.Count = 1;
 
-                IDXGISwapChain1* sc1 = nullptr;
-                hr = factory->CreateSwapChainForHwnd(cmdQueue, hw, &scd, nullptr, nullptr, &sc1);
-                if (SUCCEEDED(hr) && sc1) {
-                    void** vtable = *(void***)sc1;
-                    g_presentAddr = (uintptr_t)vtable[8];
-                    g_isD3D12 = true;
-                    Log("HookInit: D3D12 Present addr=%p", (void*)g_presentAddr);
-                    sc1->Release();
+                    IDXGISwapChain1* sc1 = nullptr;
+                    hr = factory->CreateSwapChainForHwnd(cmdQueue, hw, &scd, nullptr, nullptr, &sc1);
+                    if (SUCCEEDED(hr) && sc1) {
+                        void** vtable = *(void***)sc1;
+                        g_presentAddr = (uintptr_t)vtable[8];
+                        g_isD3D12 = true;
+                        WriteStep(55, "D3D12 Present captured");
+                        sc1->Release();
+                    }
+
+                    cmdQueue->Release();
+                    DestroyWindow(hw);
+                    UnregisterClassW(L"DX12", wc.hInstance);
                 }
-
-                cmdQueue->Release();
-                DestroyWindow(hw);
-                UnregisterClassW(L"DX12", wc.hInstance);
+                d3d12dev->Release();
+            } else {
+                WriteStep(52, "D3D12CreateDevice FAILED");
             }
-            d3d12dev->Release();
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            char emsg[128];
+            wsprintfA(emsg, "D3D12 path EXCEPTION 0x%08X, falling back to D3D11", GetExceptionCode());
+            WriteStep(59, emsg);
         }
+
         factory->Release();
+    } else {
+        WriteStep(51, "CreateDXGIFactory1 FAILED");
     }
 
-    // Fallback to D3D11 if D3D12 didn't work
     if (g_presentAddr == 0) {
-        Log("HookInit: D3D12 failed, trying D3D11");
+        WriteStep(60, "Trying D3D11 fallback");
 
-        WNDCLASSEXW wc = {sizeof(wc), 0, DefWindowProcW, 0, 0,
-                          GetModuleHandleW(NULL), NULL, NULL, NULL, NULL,
-                          L"DX", NULL};
-        RegisterClassExW(&wc);
-        HWND hw = CreateWindowExW(0, L"DX", L"", WS_OVERLAPPEDWINDOW,
-                                  0, 0, 2, 2, NULL, NULL, wc.hInstance, NULL);
+        __try {
+            WNDCLASSEXW wc = {sizeof(wc), 0, DefWindowProcW, 0, 0,
+                              GetModuleHandleW(NULL), NULL, NULL, NULL, NULL,
+                              L"DX", NULL};
+            RegisterClassExW(&wc);
+            HWND hw = CreateWindowExW(0, L"DX", L"", WS_OVERLAPPEDWINDOW,
+                                      0, 0, 2, 2, NULL, NULL, wc.hInstance, NULL);
 
-        DXGI_SWAP_CHAIN_DESC sd = {};
-        sd.BufferCount = 1;
-        sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        sd.BufferDesc.Width = 2; sd.BufferDesc.Height = 2;
-        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sd.OutputWindow = hw;
-        sd.SampleDesc.Count = 1;
-        sd.Windowed = TRUE;
-        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            DXGI_SWAP_CHAIN_DESC sd = {};
+            sd.BufferCount = 1;
+            sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            sd.BufferDesc.Width = 2; sd.BufferDesc.Height = 2;
+            sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            sd.OutputWindow = hw;
+            sd.SampleDesc.Count = 1;
+            sd.Windowed = TRUE;
+            sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
-        ID3D11Device* dev = nullptr;
-        IDXGISwapChain* sc = nullptr;
-        ID3D11DeviceContext* ctx = nullptr;
-        D3D_FEATURE_LEVEL fl;
+            ID3D11Device* dev = nullptr;
+            IDXGISwapChain* sc = nullptr;
+            ID3D11DeviceContext* ctx = nullptr;
+            D3D_FEATURE_LEVEL fl;
 
-        hr = D3D11CreateDeviceAndSwapChain(
-            NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
-            NULL, 0, D3D11_SDK_VERSION,
-            &sd, &sc, &dev, &fl, &ctx);
+            WriteStep(61, "D3D11CreateDeviceAndSwapChain");
+            hr = D3D11CreateDeviceAndSwapChain(
+                NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
+                NULL, 0, D3D11_SDK_VERSION,
+                &sd, &sc, &dev, &fl, &ctx);
 
-        if (SUCCEEDED(hr) && sc) {
-            void** vtable = *(void***)sc;
-            g_presentAddr = (uintptr_t)vtable[8];
-            Log("HookInit: D3D11 Present addr=%p", (void*)g_presentAddr);
-            sc->Release();
-            dev->Release();
-            ctx->Release();
+            if (SUCCEEDED(hr) && sc) {
+                void** vtable = *(void***)sc;
+                g_presentAddr = (uintptr_t)vtable[8];
+                WriteStep(62, "D3D11 Present captured");
+                sc->Release();
+                dev->Release();
+                ctx->Release();
+            } else {
+                WriteStep(62, "D3D11 FAILED too");
+            }
+
+            DestroyWindow(hw);
+            UnregisterClassW(L"DX", wc.hInstance);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            char emsg[128];
+            wsprintfA(emsg, "D3D11 path EXCEPTION 0x%08X", GetExceptionCode());
+            WriteStep(69, emsg);
         }
-
-        DestroyWindow(hw);
-        UnregisterClassW(L"DX", wc.hInstance);
     }
 
     if (g_presentAddr == 0) {
+        WriteStep(70, "NO Present addr found");
         Log("HookInit: FAILED - no Present address found");
         return false;
     }
 
+    WriteStep(70, "Installing inline detour");
     Log("HookInit: installing inline detour at %p (isD3D12=%d)", (void*)g_presentAddr, g_isD3D12);
     g_hooked = InstallInlineDetour((void*)g_presentAddr, (void*)hkPresentCapture, &g_oPresent);
+    WriteStep(71, g_hooked ? "detour OK" : "detour FAILED");
     Log("HookInit: detour installed = %d", g_hooked);
     return g_hooked;
 }

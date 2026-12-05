@@ -1,16 +1,51 @@
+# Build artifacts
 *.obj
 *.exp
 *.lib
 *.pdb
 *.ilk
+*.res
 *.log
-*.ini
+
+# Binaries (build locally)
+*.obj
+*.dll
+*.sys
+esp_inject.dll
+driver/kdmapper.exe
+driver/vmread.sys
+
+# Keep the distributable
+!GoToHack.exe
+
+# IDE
+.vs/
+*.suo
+*.user
+
+# Temp
 build/
 dist/
 __pycache__/
 *.spec
-esp_inject.dll
-*.dll.bak*
-*.exe.old
-inject_output.log
-driver_output.log
+
+# Junk from other projects
+df/
+goldspoof/
+gotohack-main/
+gotohack-main.zip
+driverspoof-analysis/
+Spoof win10/
+rea/
+gui/
+legacy/
+mapper/
+reference/
+scripts/
+hwid_before.txt
+hwid_after.txt
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
