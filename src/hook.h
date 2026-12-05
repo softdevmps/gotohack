@@ -5,6 +5,8 @@
 #include <d3d11.h>
 #include <dxgi.h>
 
+class Aimbot;
+
 bool  HookInit();
 void  HookRemove();
 bool  HookReady();
@@ -13,3 +15,4 @@ ID2D1RenderTarget* GetRenderTarget();
 IDWriteFactory*    GetDWriteFactory();
 float GetScreenW();
 float GetScreenH();
+Aimbot* GetAimbot();

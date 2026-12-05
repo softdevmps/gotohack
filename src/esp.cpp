@@ -21,7 +21,7 @@ constexpr uint32_t COL_PANEL    = 0x0A0A1E;
 
 constexpr float RADAR_SIZE   = 200.0f;
 constexpr float RADAR_MARGIN = 20.0f;
-constexpr float RADAR_RANGE  = 30000.0f;
+constexpr float RADAR_RANGE  = 100000.0f;
 
 // ── Resource management ──
 
@@ -169,25 +169,20 @@ void ESPRenderer::DrawSkeleton(const PlayerData& p, const GameReader& game,
     struct SB { float x, y; bool ok; };
     SB screen[off::MAX_BONES] = {};
 
+    int valid = 0;
     for (auto& [idx, wp] : p.bones) {
         if (idx < 0 || idx >= off::MAX_BONES) continue;
         Vec3 delta = wp - p.position;
         if (delta.Length() > 300.0f) continue;
         Vec2 sp;
-        if (WorldToScreen(wp, game.cam_pos, vv, game.fov, sw, sh, sp))
+        if (WorldToScreen(wp, game.cam_pos, vv, game.fov, sw, sh, sp)) {
             screen[idx] = {sp.x, sp.y, true};
-    }
-
-    int valid = 0;
-    for (int i = 0; i < SKELETON_COUNT; i++) {
-        int a = SKELETON[i].a, b = SKELETON[i].b;
-        if (a >= off::MAX_BONES || b >= off::MAX_BONES) continue;
-        if (!screen[a].ok || !screen[b].ok) continue;
-        valid++;
-        bounds[0] = (std::min)(bounds[0], (std::min)(screen[a].x, screen[b].x));
-        bounds[1] = (std::min)(bounds[1], (std::min)(screen[a].y, screen[b].y));
-        bounds[2] = (std::max)(bounds[2], (std::max)(screen[a].x, screen[b].x));
-        bounds[3] = (std::max)(bounds[3], (std::max)(screen[a].y, screen[b].y));
+            bounds[0] = (std::min)(bounds[0], sp.x);
+            bounds[1] = (std::min)(bounds[1], sp.y);
+            bounds[2] = (std::max)(bounds[2], sp.x);
+            bounds[3] = (std::max)(bounds[3], sp.y);
+            valid++;
+        }
     }
     if (valid < 3) { bounds[0] = 0; return; }
 
@@ -249,26 +244,19 @@ void ESPRenderer::DrawInfo(const PlayerData& p, const GameReader& game,
         for (size_t i = 0; i < ol && i < 30; i++) op_buf[i] = (wchar_t)p.operator_name[i];
         op_buf[ol < 30 ? ol : 30] = 0;
     }
-    wchar_t name_part[128];
+    wchar_t line[256];
     if (op_buf[0])
-        swprintf_s(name_part, L"%s [%s]", p.name.c_str(), op_buf);
+        swprintf_s(line, L"%s [%s]  %.0fm", p.name.c_str(), op_buf, dist);
     else
-        swprintf_s(name_part, L"%s", p.name.c_str());
-    wchar_t dist_part[32];
-    swprintf_s(dist_part, L"  %.0fm", dist);
-
-    float name_w = wcslen(name_part) * 5.8f;
-    float dist_w = wcslen(dist_part) * 5.8f;
-    float total_w = name_w + dist_w;
+        swprintf_s(line, L"%s  %.0fm", p.name.c_str(), dist);
+    float tw = wcslen(line) * 5.8f;
     float ny = t - text_h - gap - 2;
-    float start_x = cx - total_w * 0.5f;
 
-    auto name_br = GetBrush(color, 0.95f);
-    if (name_br)
-        DrawTextLine(name_part, start_x - 3, ny - 2, start_x + name_w + 3, ny + text_h + 2, name_br, true);
-    auto dist_br = GetBrush(g_config.col_distance, 0.95f);
-    if (dist_br)
-        DrawTextLine(dist_part, start_x + name_w - 3, ny - 2, start_x + total_w + 3, ny + text_h + 2, dist_br, true);
+    auto nb = GetBrush(COL_WHITE, 0.95f);
+    if (nb) {
+        float pl = cx - tw/2 - 6, pr = cx + tw/2 + 6;
+        DrawTextLine(line, pl, ny - 2, pr, ny + text_h + 2, nb, true);
+    }
 
     // ── Row 2: Equipment badges + weapon ──
     struct Badge { wchar_t text[12]; uint32_t col; };
@@ -295,15 +283,15 @@ void ESPRenderer::DrawInfo(const PlayerData& p, const GameReader& game,
 
     float by = ny - text_h - gap - 4;
     float badge_gap = 3.0f;
-    float badge_tw = 0;
+    float total_w = 0;
     float bws[5];
     for (int i = 0; i < bc; i++) {
         bws[i] = wcslen(badges[i].text) * 5.5f + 10;
-        badge_tw += bws[i];
-        if (i > 0) badge_tw += badge_gap;
+        total_w += bws[i];
+        if (i > 0) total_w += badge_gap;
     }
 
-    float sx = cx - badge_tw * 0.5f;
+    float sx = cx - total_w * 0.5f;
 
     float cur = sx;
     for (int i = 0; i < bc; i++) {
@@ -425,13 +413,32 @@ void ESPRenderer::DrawRadar(const GameReader& game) {
 
 // ── Main render ──
 
-void ESPRenderer::Render(const GameReader& game) {
+void ESPRenderer::Render(const GameReader& game, const Aimbot& aim) {
     ID2D1RenderTarget* rt = GetRenderTarget();
     if (!rt || !game.camera_ok) return;
 
     BindRT(rt);
     float sw = GetScreenW(), sh = GetScreenH();
     ViewVectors vv = MakeViewVectors(game.cam_rot.pitch, game.cam_rot.yaw, game.cam_rot.roll);
+    constexpr float D2R = 3.14159265358979f / 180.0f;
+
+    if (aim.config.enabled && aim.config.showFovCircle) {
+        float radius = tanf(aim.config.fov * D2R) * (sw * 0.5f) / tanf(game.fov * D2R * 0.5f);
+        if (radius > 1.0f && radius < sw) {
+            auto fovBr = GetBrush(0xFFFFFF, 0.15f);
+            if (fovBr) m_rt->DrawEllipse({{sw * 0.5f, sh * 0.5f}, radius, radius}, fovBr, 1.0f);
+        }
+    }
+
+    if (aim.HasTarget()) {
+        Vec2 tp;
+        if (WorldToScreen(aim.TargetHead(), game.cam_pos, vv, game.fov, sw, sh, tp)) {
+            auto aimDot = GetBrush(0xFF4455, 0.9f);
+            if (aimDot) m_rt->FillEllipse({{tp.x, tp.y}, 4.0f, 4.0f}, aimDot);
+            auto aimRing = GetBrush(0xFF4455, 0.4f);
+            if (aimRing) m_rt->DrawEllipse({{tp.x, tp.y}, 8.0f, 8.0f}, aimRing, 1.5f);
+        }
+    }
 
     for (auto& p : game.players) {
         if (p.is_local) continue;
@@ -463,52 +470,114 @@ void ESPRenderer::Render(const GameReader& game) {
         }
         if (p.is_dead || p.is_extracted) continue;
 
-        float skel_bounds[4] = {};
-        if (g_config.show_skeleton)
-            DrawSkeleton(p, game, g_config.col_skeleton, skel_bounds);
+        Vec3 delta3 = p.position - game.cam_pos;
+        float dist_m = delta3.Length() / 100.0f;
+        Vec2 sp_test;
+        bool on_screen = WorldToScreen(p.position, game.cam_pos, vv, game.fov, sw, sh, sp_test)
+                         && sp_test.x >= -80 && sp_test.x <= sw + 80
+                         && sp_test.y >= -80 && sp_test.y <= sh + 80;
 
-        float bl, bt, bw, bh;
-        if (skel_bounds[0] < skel_bounds[2]) {
-            float pad_x = (skel_bounds[2] - skel_bounds[0]) * 0.15f;
-            float pad_y = (skel_bounds[3] - skel_bounds[1]) * 0.05f;
-            bl = skel_bounds[0] - pad_x;
-            bt = skel_bounds[1] - pad_y;
-            bw = (std::max)(skel_bounds[2] - skel_bounds[0] + 2 * pad_x, 8.0f);
-            bh = (std::max)(skel_bounds[3] - skel_bounds[1] + 2 * pad_y, 12.0f);
-        } else {
-            Vec3 feet = p.position;
-            Vec3 head = {p.position.x, p.position.y, p.position.z + 180.0f};
-            Vec2 sp_feet, sp_head;
-            bool f_ok = WorldToScreen(feet, game.cam_pos, vv, game.fov, sw, sh, sp_feet);
-            bool h_ok = WorldToScreen(head, game.cam_pos, vv, game.fov, sw, sh, sp_head);
-            if (!f_ok && !h_ok) continue;
-            if (f_ok && h_ok) {
-                bh = (std::max)(fabsf(sp_feet.y - sp_head.y), 12.0f);
-                bw = (std::max)(bh * 0.45f, 8.0f);
-                float mid_x = (sp_feet.x + sp_head.x) * 0.5f;
-                bl = mid_x - bw * 0.5f;
-                bt = (std::min)(sp_head.y, sp_feet.y);
-            } else {
-                Vec2 sp = f_ok ? sp_feet : sp_head;
-                bw = 20; bh = 30;
-                bl = sp.x - bw * 0.5f;
-                bt = sp.y - bh * 0.5f;
+        if (on_screen) {
+            float skel_bounds[4] = {};
+            if (g_config.show_skeleton)
+                DrawSkeleton(p, game, g_config.col_skeleton, skel_bounds);
+
+            float bl, bt, bw, bh;
+            bool use_skel = skel_bounds[0] < skel_bounds[2];
+            if (use_skel) {
+                float raw_w = skel_bounds[2] - skel_bounds[0];
+                float raw_h = skel_bounds[3] - skel_bounds[1];
+                float max_h = (dist_m > 1.0f) ? 25000.0f / dist_m : 500.0f;
+                max_h = (std::max)(max_h, 20.0f);
+                if (raw_w > 300 || raw_h > max_h || raw_h < 4 ||
+                    (raw_w > 2 && raw_h / raw_w > 5.0f))
+                    use_skel = false;
             }
-        }
+            if (use_skel) {
+                float pad_x = (skel_bounds[2] - skel_bounds[0]) * 0.15f;
+                float pad_y = (skel_bounds[3] - skel_bounds[1]) * 0.05f;
+                bl = skel_bounds[0] - pad_x;
+                bt = skel_bounds[1] - pad_y;
+                bw = (std::max)(skel_bounds[2] - skel_bounds[0] + 2 * pad_x, 8.0f);
+                bh = (std::max)(skel_bounds[3] - skel_bounds[1] + 2 * pad_y, 12.0f);
+            } else {
+                constexpr float D2R_fb = 3.14159265358979f / 180.0f;
+                float focal = (sw * 0.5f) / tanf(game.fov * D2R_fb * 0.5f);
+                float dist_u = dist_m * 100.0f;
+                if (dist_u < 100.0f) dist_u = 100.0f;
+                bh = 180.0f / dist_u * focal;
+                bh = (std::max)(bh, 12.0f);
+                bh = (std::min)(bh, 120.0f);
+                bw = bh * 0.5f;
+                bl = sp_test.x - bw * 0.5f;
+                bt = sp_test.y - bh;
+            }
 
-        if (g_config.show_box)
-            DrawCornerBox(bl, bt, bl + bw, bt + bh, g_config.col_box);
-        if (g_config.show_info)
-            DrawInfo(p, game, bl, bt, bl + bw, bt + bh, g_config.col_name);
-        if (g_config.show_hp)
-            DrawHPBar(p, bl, bt, bl + bw, bt + bh);
+            if (g_config.show_box)
+                DrawCornerBox(bl, bt, bl + bw, bt + bh, g_config.col_box);
+            if (g_config.show_info)
+                DrawInfo(p, game, bl, bt, bl + bw, bt + bh, g_config.col_name);
+            if (g_config.show_hp)
+                DrawHPBar(p, bl, bt, bl + bw, bt + bh);
 
-        // Snap lines
-        if (g_config.show_snapline) {
-            float foot_x = (bl + bl + bw) * 0.5f;
-            float foot_y = bt + bh;
-            auto snap = GetBrush(g_config.col_snapline, 0.4f);
-            if (snap) m_rt->DrawLine({sw * 0.5f, sh}, {foot_x, foot_y}, snap, 1.0f);
+            if (g_config.show_snapline) {
+                float foot_x = (bl + bl + bw) * 0.5f;
+                float foot_y = bt + bh;
+                auto snap = GetBrush(g_config.col_snapline, 0.4f);
+                if (snap) m_rt->DrawLine({sw * 0.5f, sh}, {foot_x, foot_y}, snap, 1.0f);
+            }
+        } else {
+            constexpr float D2R = 3.14159265358979f / 180.0f;
+            float depth = delta3.Dot(vv.fwd);
+            float horiz = delta3.Dot(vv.right);
+            float vert  = delta3.Dot(vv.up);
+            float sx, sy;
+            if (depth > 1.0f) {
+                float focal = (sw * 0.5f) / tanf(game.fov * D2R * 0.5f);
+                sx = horiz / depth * focal;
+                sy = -vert / depth * focal;
+            } else {
+                sx = horiz;
+                sy = -vert;
+                if (fabsf(sx) < 0.01f && fabsf(sy) < 0.01f) sx = 1.0f;
+            }
+            float angle = atan2f(sy, sx);
+            float margin = 50.0f;
+            float half_w = sw * 0.5f - margin;
+            float half_h = sh * 0.5f - margin;
+            float ca = cosf(angle), sa = sinf(angle);
+            float tx = (fabsf(ca) > 0.001f) ? fabsf(half_w / ca) : 1e9f;
+            float ty = (fabsf(sa) > 0.001f) ? fabsf(half_h / sa) : 1e9f;
+            float t = (std::min)(tx, ty);
+            float ex = sw * 0.5f + ca * t;
+            float ey = sh * 0.5f + sa * t;
+
+            float as = 14.0f;
+            float ax = ca * as, ay = sa * as;
+            float px = -sa * as * 0.5f, py = ca * as * 0.5f;
+            D2D1_POINT_2F tri[3] = {
+                {ex + ax * 0.3f, ey + ay * 0.3f},
+                {ex - ax + px, ey - ay + py},
+                {ex - ax - px, ey - ay - py}
+            };
+            auto glow = GetBrush(COL_CYAN, 0.15f);
+            auto edge = GetBrush(COL_CYAN, 0.9f);
+            if (glow) {
+                m_rt->DrawLine(tri[0], tri[1], glow, 6.0f);
+                m_rt->DrawLine(tri[0], tri[2], glow, 6.0f);
+                m_rt->DrawLine(tri[1], tri[2], glow, 6.0f);
+            }
+            if (edge) {
+                m_rt->DrawLine(tri[0], tri[1], edge, 2.0f);
+                m_rt->DrawLine(tri[0], tri[2], edge, 2.0f);
+                m_rt->DrawLine(tri[1], tri[2], edge, 1.5f);
+            }
+            wchar_t buf[32];
+            swprintf_s(buf, L"%.0fm", dist_m);
+            float lx = ex - ca * 28.0f;
+            float ly = ey - sa * 28.0f;
+            auto tb = GetBrush(COL_WHITE, 0.85f);
+            if (tb) DrawTextLine(buf, lx - 22, ly - 8, lx + 22, ly + 8, tb, true);
         }
     }
 

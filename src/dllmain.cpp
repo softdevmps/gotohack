@@ -11,12 +11,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(hModule);
         g_module = hModule;
 
-        char markerPath[MAX_PATH];
-        if (GetEnvironmentVariableA("USERPROFILE", markerPath, MAX_PATH))
-            strcat_s(markerPath, "\\Desktop\\esp_dllmain.txt");
-        else
-            strcpy_s(markerPath, "C:\\Users\\Mauri\\Desktop\\esp_dllmain.txt");
-        HANDLE hMarker = CreateFileA(markerPath,
+        HANDLE hMarker = CreateFileA("C:\\Users\\Puky\\Desktop\\esp_dllmain.txt",
             GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hMarker != INVALID_HANDLE_VALUE) {
             const char* msg = "DllMain called\r\n";

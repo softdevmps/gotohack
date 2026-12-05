@@ -1,5 +1,6 @@
 #pragma once
 #include "game.h"
+#include "aimbot.h"
 #include <d2d1.h>
 #include <dwrite.h>
 #include <unordered_map>
@@ -8,7 +9,7 @@ class ESPRenderer {
 public:
     ESPRenderer();
     ~ESPRenderer();
-    void Render(const GameReader& game);
+    void Render(const GameReader& game, const Aimbot& aim);
 
 private:
     ID2D1RenderTarget* m_rt = nullptr;

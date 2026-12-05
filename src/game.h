@@ -60,16 +60,18 @@ public:
     int   local_team  = -1;
 
     std::vector<PlayerData> players;
+    uintptr_t local_pc   = 0;
 
 private:
     uintptr_t base       = 0;
     uintptr_t pool       = 0;
     uintptr_t gisc       = 0;
     uintptr_t gs         = 0;
-    uintptr_t local_pc   = 0;
+    uintptr_t level      = 0;
     uintptr_t local_ps   = 0;
     uintptr_t local_pawn = 0;
     uintptr_t cam_mgr    = 0;
+    uintptr_t prev_gs    = 0;
 
     float last_full_scan = 0;
     float last_equip     = 0;
@@ -93,6 +95,9 @@ private:
     void FindGISC();
     void FindGameState();
     void WalkChain();
+    void FindLevel();
+    void FindGameStateFromLevel();
+    void FindCameraManagerFromLevel();
     void ScanPlayers();
     void RefreshPlayers();
     uintptr_t FindPawn(uintptr_t ps);
@@ -103,6 +108,7 @@ private:
     // Per-frame
     void UpdateCamera();
     void UpdatePositions();
+    Vec3 ReadPosition(uintptr_t component);
     void UpdateBones(PlayerData& p);
     void UpdateVitals();
     void UpdateEquipment();

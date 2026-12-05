@@ -16,6 +16,7 @@ import ctypes
 import ctypes.wintypes
 import os
 import struct
+import subprocess
 import sys
 import time
 
@@ -176,7 +177,7 @@ class KernelBridge:
         if self.evt_resp: kernel32.CloseHandle(self.evt_resp)
 
 
-def find_game_pid():
+def _enum_processes():
     TH32CS_SNAPPROCESS = 0x2
     kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
 
@@ -196,23 +197,121 @@ def find_game_pid():
 
     snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snap is None or snap == ctypes.c_void_p(-1).value:
-        return 0
+        return
     pe = PROCESSENTRY32W()
     pe.dwSize = ctypes.sizeof(pe)
     if not kernel32.Process32FirstW(snap, ctypes.byref(pe)):
         kernel32.CloseHandle(snap)
-        return 0
-
-    target = "deltaforceclient-win64-shipping.exe"
+        return
     while True:
-        if pe.szExeFile.lower() == target:
-            pid = pe.th32ProcessID
-            kernel32.CloseHandle(snap)
-            return pid
+        yield pe.szExeFile.lower(), pe.th32ProcessID
+        pe.dwSize = ctypes.sizeof(pe)
         if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
             break
     kernel32.CloseHandle(snap)
+
+
+def find_game_pid():
+    for name, pid in _enum_processes():
+        if name == "deltaforceclient-win64-shipping.exe":
+            return pid
     return 0
+
+
+def _get_window_title(pid):
+    """Get the main window title for a process."""
+    user32 = ctypes.windll.user32
+    result = []
+    def _cb(hwnd, _):
+        tid_pid = ctypes.wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(tid_pid))
+        if tid_pid.value == pid and user32.IsWindowVisible(hwnd):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                result.append(buf.value)
+        return True
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return result
+
+
+def find_discord_pid():
+    overlay_pid = 0
+    browser_pid = 0
+    renderer_pid = 0
+    renderer_ws = 0
+    fallback_pid = 0
+
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = ctypes.c_void_p
+
+    cmdlines = {}
+    try:
+        out = subprocess.check_output(
+            'wmic process where "name=\'discord.exe\'" get processid,commandline /format:list',
+            stderr=subprocess.DEVNULL, text=True, timeout=10, shell=True
+        )
+        cmdline = ""
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("CommandLine="):
+                cmdline = line[12:]
+            elif line.startswith("ProcessId="):
+                pid = int(line[10:])
+                cmdlines[pid] = cmdline
+                cmdline = ""
+    except Exception:
+        pass
+
+    for name, pid in _enum_processes():
+        if name != "discord.exe":
+            continue
+        if not fallback_pid:
+            fallback_pid = pid
+
+        titles = _get_window_title(pid)
+        for t in titles:
+            if "overlay" in t.lower():
+                overlay_pid = pid
+                break
+
+        cmd = cmdlines.get(pid, "")
+        if cmd and "--type=" not in cmd:
+            browser_pid = pid
+        elif "--type=renderer" in cmd:
+            hproc = k32.OpenProcess(0x0400 | 0x0010, False, pid)
+            if hproc:
+                class PMC(ctypes.Structure):
+                    _fields_ = [("cb", ctypes.c_uint32), ("PageFaultCount", ctypes.c_uint32),
+                                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+                pmc = PMC()
+                pmc.cb = ctypes.sizeof(pmc)
+                psapi = ctypes.windll.psapi
+                if psapi.GetProcessMemoryInfo(ctypes.c_void_p(hproc), ctypes.byref(pmc), pmc.cb):
+                    ws = pmc.WorkingSetSize
+                    if ws > renderer_ws:
+                        renderer_ws = ws
+                        renderer_pid = pid
+                k32.CloseHandle(ctypes.c_void_p(hproc))
+
+    # Renderer is safest target (isolated process, won't crash Discord)
+    if renderer_pid:
+        print(f"  [*] Discord renderer: PID {renderer_pid} ({renderer_ws // (1024*1024)}MB)", flush=True)
+        return renderer_pid
+    if overlay_pid:
+        print(f"  [*] Discord overlay owner: PID {overlay_pid}", flush=True)
+        return overlay_pid
+    if browser_pid:
+        print(f"  [*] Discord browser: PID {browser_pid}", flush=True)
+        return browser_pid
+    if fallback_pid:
+        print(f"  [*] Discord process (fallback): PID {fallback_pid}", flush=True)
+    return fallback_pid
 
 
 class PE:
@@ -245,7 +344,6 @@ class PE:
         self.import_rva, self.import_size = struct.unpack_from("<II", data, dd_off + 8)
         self.except_rva, self.except_size = struct.unpack_from("<II", data, dd_off + 24)
         self.reloc_rva, self.reloc_size   = struct.unpack_from("<II", data, dd_off + 40)
-        self.loadconfig_rva, self.loadconfig_size = struct.unpack_from("<II", data, dd_off + 80)
 
         sec_off = oh_off + self.opt_hdr_size
         self.sections = []
@@ -299,62 +397,6 @@ def _process_relocations(image, pe, delta):
     print(f"    Relocations: {count} entries, delta={delta:#x}")
 
 
-def _disable_cfg(image, pe, image_alloc):
-    """Disable CFG (Control Flow Guard) in the mapped image.
-    CFG causes crashes in manually mapped DLLs because indirect calls go through
-    a validation function that rejects addresses not in the process CFG bitmap.
-    Fix: check pointer -> RET stub, dispatch pointer -> JMP RAX stub."""
-    if not pe.loadconfig_rva:
-        return
-    lc = pe.loadconfig_rva
-    lc_size = struct.unpack_from("<I", image, lc)[0]
-    if lc_size < 0x94:
-        return
-    guard_flags = struct.unpack_from("<I", image, lc + 0x90)[0]
-    if not (guard_flags & 0x100):
-        print("[*] CFG not active — no patch needed")
-        return
-
-    cfg_check_va = struct.unpack_from("<Q", image, lc + 0x70)[0]
-    cfg_dispatch_va = struct.unpack_from("<Q", image, lc + 0x78)[0]
-
-    ret_rva = None
-    jmp_rax_rva = None
-    for sec in pe.sections:
-        if not (sec['chars'] & SECTION_MEM_EXECUTE):
-            continue
-        end = sec['vrva'] + min(sec['vsize'], sec['raw_size'])
-        for off in range(sec['vrva'], end):
-            if ret_rva is None and image[off] == 0xC3:
-                ret_rva = off
-            if jmp_rax_rva is None and off + 1 < end and image[off] == 0xFF and image[off + 1] == 0xE0:
-                jmp_rax_rva = off
-            if ret_rva is not None and jmp_rax_rva is not None:
-                break
-        if ret_rva is not None and jmp_rax_rva is not None:
-            break
-
-    if ret_rva is None:
-        print("[!] Cannot find RET instruction for CFG patch")
-        return
-
-    patched = 0
-    if cfg_check_va:
-        ptr_rva = cfg_check_va - image_alloc
-        if 0 <= ptr_rva < len(image) - 8:
-            struct.pack_into("<Q", image, ptr_rva, image_alloc + ret_rva)
-            patched += 1
-    if cfg_dispatch_va:
-        ptr_rva = cfg_dispatch_va - image_alloc
-        if 0 <= ptr_rva < len(image) - 8:
-            target_rva = jmp_rax_rva if jmp_rax_rva is not None else ret_rva
-            struct.pack_into("<Q", image, ptr_rva, image_alloc + target_rva)
-            patched += 1
-
-    struct.pack_into("<I", image, lc + 0x90, 0)
-    print(f"[+] CFG disabled: {patched} pointers patched (check->RET@{image_alloc + ret_rva:#x}, dispatch->{'JMP RAX' if jmp_rax_rva else 'RET'}@{image_alloc + (jmp_rax_rva or ret_rva):#x})")
-
-
 def _find_code_cave(min_size=16):
     kernel32.GetModuleHandleA.restype = ctypes.c_void_p
     for mod_name in [b"kernel32.dll", b"ntdll.dll", b"kernelbase.dll"]:
@@ -377,7 +419,7 @@ def _find_code_cave(min_size=16):
             scan_data = bytes((ctypes.c_ubyte * vsize).from_address(scan_addr))
             best_start = best_len = run_start = run_len = 0
             for j, b in enumerate(scan_data):
-                if b == 0xCC:
+                if b in (0xCC, 0x00):
                     if run_len == 0: run_start = j
                     run_len += 1
                     if run_len > best_len:
@@ -497,193 +539,14 @@ def _alloc_in_process(kb, pid, size, prot=PAGE_EXECUTE_READWRITE):
     return addr or 0
 
 
-def _preload_deps_in_target(kb, pid):
-    """Pre-load dependency DLLs in the game process via LoadLibraryA.
-
-    Our import resolution uses local (Python process) addresses for DLLs like
-    d2d1.dll.  ASLR is per-boot, so if the DLL is loaded in both processes the
-    address matches.  But if the game hasn't loaded it, the IAT entry points to
-    unmapped memory and the first call (e.g. D2D1CreateFactory) crashes."""
-    kernel32.GetModuleHandleA.restype = ctypes.c_void_p
-    kernel32.GetProcAddress.restype = ctypes.c_void_p
-    kernel32.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-
-    k32_mod = kernel32.GetModuleHandleA(b"kernel32.dll")
-    load_lib_a = kernel32.GetProcAddress(k32_mod, b"LoadLibraryA")
-    if not load_lib_a:
-        print("[!] Cannot resolve LoadLibraryA")
-        return
-
-    dep_dlls = [b"d3d11.dll", b"d3d12.dll", b"dxgi.dll", b"d2d1.dll", b"DWrite.dll", b"dwmapi.dll", b"dcomp.dll"]
-    need_load = []
-
-    for name in dep_dlls:
-        local_base = kernel32.GetModuleHandleA(name)
-        if not local_base:
-            local_base = kernel32.LoadLibraryA(name)
-        if not local_base:
-            print(f"    [!] Cannot resolve {name.decode()} locally")
-            continue
-        data = kb.read(pid, local_base, 2)
-        if data and data[:2] == b'MZ':
-            print(f"    {name.decode():20s} OK in game at {local_base:#x}")
-        else:
-            print(f"    {name.decode():20s} MISSING in game — will load")
-            need_load.append(name)
-
-    if not need_load:
-        print("[+] All dependency DLLs already in game process")
-        return
-
-    still_needed = list(need_load)
-    for attempt in range(3):
-        for name in list(still_needed):
-            str_alloc = _alloc_in_process(kb, pid, 64, PAGE_READWRITE)
-            if not str_alloc:
-                print(f"    [!] Cannot alloc for {name.decode()}")
-                continue
-            _write_to_process(kb, pid, str_alloc, name + b'\x00')
-            kb.create_thread(pid, load_lib_a, str_alloc)
-
-        time.sleep(2.0)
-
-        loaded = []
-        for name in still_needed:
-            local_base = kernel32.GetModuleHandleA(name)
-            if not local_base:
-                local_base = kernel32.LoadLibraryA(name)
-            if local_base:
-                data = kb.read(pid, local_base, 2)
-                if data and data[:2] == b'MZ':
-                    print(f"    {name.decode():20s} loaded at {local_base:#x}")
-                    loaded.append(name)
-                    continue
-            print(f"    {name.decode():20s} NOT loaded (attempt {attempt+1}/3)")
-        for n in loaded:
-            still_needed.remove(n)
-        if not still_needed:
-            break
-
-    if not still_needed:
-        print(f"[+] {len(need_load)} dependency DLLs pre-loaded in game")
-    else:
-        for name in still_needed:
-            print(f"    {name.decode():20s} FAILED to load after 3 attempts!")
-        print("[!] Some DLLs failed to load — injection may crash")
-
-
-def _fix_overlay_transparency(kb, pid):
-    """Fix overlay transparency on Windows 11.
-
-    After the DLL creates its overlay window, we inject a small shellcode that
-    calls DwmExtendFrameIntoClientArea(hwnd, MARGINS{-1,-1,-1,-1}).  Combined
-    with the alpha=0 clear-color patch, this tells the DWM to composite the
-    overlay using per-pixel alpha instead of the broken LWA_COLORKEY path."""
-    user32 = ctypes.windll.user32
-    user32.EnumWindows.restype = ctypes.c_bool
-    user32.GetClassNameW.restype = ctypes.c_int
-    user32.IsWindowVisible.restype = ctypes.c_bool
-    user32.GetWindowThreadProcessId.restype = ctypes.wintypes.DWORD
-    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-
-    target_pid = pid
-    result = [None]
-    class_buf = ctypes.create_unicode_buffer(256)
-
-    def _enum_cb(hwnd, _lp):
-        user32.GetClassNameW(hwnd, class_buf, 256)
-        if class_buf.value != "MSCTFIME":
-            return True
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        wpid = ctypes.wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
-        if wpid.value == target_pid:
-            result[0] = hwnd
-            return False
-        return True
-
-    cb = WNDENUMPROC(_enum_cb)
-
-    print("[*] Waiting for overlay window...")
-    hwnd = None
-    for _ in range(50):
-        time.sleep(0.1)
-        result[0] = None
-        user32.EnumWindows(cb, 0)
-        if result[0]:
-            hwnd = result[0]
-            break
-
-    if not hwnd:
-        print("[*] Overlay window not found — skipping DWM fix")
-        return
-
-    print(f"[+] Overlay window: {hwnd:#x}")
-
-    kernel32.GetModuleHandleA.restype = ctypes.c_void_p
-    kernel32.GetProcAddress.restype = ctypes.c_void_p
-    kernel32.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-    kernel32.LoadLibraryA.restype = ctypes.c_void_p
-
-    dwm_mod = kernel32.LoadLibraryA(b"dwmapi.dll")
-    if not dwm_mod:
-        print("[!] Cannot load dwmapi.dll locally")
-        return
-    dwm_extend = kernel32.GetProcAddress(dwm_mod, b"DwmExtendFrameIntoClientArea")
-    if not dwm_extend:
-        print("[!] Cannot find DwmExtendFrameIntoClientArea")
-        return
-
-    # Param struct: HWND(8) + MARGINS(4x4=16) + func_addr(8) = 32 bytes
-    param = bytearray(0x20)
-    struct.pack_into('<Q', param, 0x00, hwnd)         # HWND
-    struct.pack_into('<i', param, 0x08, -1)            # MARGINS.left
-    struct.pack_into('<i', param, 0x0C, -1)            # MARGINS.right
-    struct.pack_into('<i', param, 0x10, -1)            # MARGINS.top
-    struct.pack_into('<i', param, 0x14, -1)            # MARGINS.bottom
-    struct.pack_into('<Q', param, 0x18, dwm_extend)   # func addr
-
-    # Shellcode: call DwmExtendFrameIntoClientArea(HWND, &MARGINS)
-    sc = bytearray()
-    sc += b'\x48\x83\xEC\x28'          # sub rsp, 0x28
-    sc += b'\x49\x89\xCA'              # mov r10, rcx
-    sc += b'\x49\x8B\x0A'              # mov rcx, [r10]       ; HWND
-    sc += b'\x49\x8D\x52\x08'          # lea rdx, [r10+8]     ; &MARGINS
-    sc += b'\x49\x8B\x42\x18'          # mov rax, [r10+0x18]  ; func
-    sc += b'\xFF\xD0'                   # call rax
-    sc += b'\x48\x83\xC4\x28'          # add rsp, 0x28
-    sc += b'\xC3'                       # ret
-
-    p_alloc = _alloc_in_process(kb, pid, len(param), PAGE_READWRITE)
-    s_alloc = _alloc_in_process(kb, pid, len(sc), PAGE_EXECUTE_READWRITE)
-    if not p_alloc or not s_alloc:
-        print("[!] Alloc failed for DWM fix shellcode")
-        return
-
-    _write_to_process(kb, pid, p_alloc, bytes(param))
-    _write_to_process(kb, pid, s_alloc, bytes(sc))
-    kb.create_thread(pid, s_alloc, p_alloc)
-    time.sleep(0.5)
-    print("[+] DwmExtendFrameIntoClientArea applied to overlay")
-
-    kb.free(pid, p_alloc)
-    kb.free(pid, s_alloc)
-
-
 def kernel_inject(pid, dll_path):
     dll_path = os.path.abspath(dll_path)
     if not os.path.isfile(dll_path):
         print(f"[-] DLL not found: {dll_path}")
         return False
 
-    desktop = os.path.join(os.environ.get("USERPROFILE", r"C:\Users\Mauri"), "Desktop")
-    puky_desktop = r"C:\Users\Puky\Desktop"
-    marker_path = os.path.join(desktop, "esp_dllmain.txt")
-    log_path = os.path.join(desktop, "esp_inject.log")
-    puky_marker = os.path.join(puky_desktop, "esp_dllmain.txt")
-    puky_log = os.path.join(puky_desktop, "esp_inject.log")
-    for f in [marker_path, log_path, puky_marker, puky_log]:
+    for f in [r"C:\Users\Puky\Desktop\esp_dllmain.txt",
+              r"C:\Users\Puky\Desktop\esp_inject.log"]:
         try: os.remove(f)
         except OSError: pass
 
@@ -725,26 +588,6 @@ def kernel_inject(pid, dll_path):
     if not _resolve_imports_local(image, pe, image_alloc):
         print("[-] Import resolution failed"); kb.close(); return False
 
-    # ── 5b. Disable CFG (Control Flow Guard) ──
-    _disable_cfg(image, pe, image_alloc)
-
-    # ── 5b2. Patch overlay clear color: alpha 1.0→0.0 for transparent background ──
-    # On Win11 the DWM composites DXGI surfaces using the alpha channel, ignoring
-    # LWA_COLORKEY.  The overlay's Clear(ColorF(0,0,0,1)) produces an opaque black
-    # background that covers the game.  Patching alpha to 0.0 makes it transparent.
-    CLEAR_COLOR_RVA = 0x38f30
-    expected_color = b'\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x3f'
-    if (CLEAR_COLOR_RVA + 16 <= len(image)
-            and bytes(image[CLEAR_COLOR_RVA:CLEAR_COLOR_RVA + 16]) == expected_color):
-        image[CLEAR_COLOR_RVA + 12:CLEAR_COLOR_RVA + 16] = b'\x00\x00\x00\x00'
-        print("[+] Overlay fix: clear alpha 1.0 -> 0.0 (transparent background)")
-    else:
-        print("[*] Overlay fix: clear color constant not at expected RVA (skipped)")
-
-    # ── 5c. Pre-load dependency DLLs in game process ──
-    print("[*] Ensuring dependency DLLs are loaded in game process...")
-    _preload_deps_in_target(kb, pid)
-
     # ── 6. Write image to target process ──
     print("[*] Writing image to target process...")
     if not _write_to_process(kb, pid, image_alloc, bytes(image)):
@@ -763,58 +606,25 @@ def kernel_inject(pid, dll_path):
     print(f"[+] Code cave at {cave_addr:#x} in {cave_mod}")
 
     # ── 9. Allocate flag for signaling ──
-    # Layout: [0:4]=stage [4:8]=exc_code [8:16]=exc_addr [16:20]=thread_id
-    flag_alloc = _alloc_in_process(kb, pid, 32, PAGE_READWRITE)
+    flag_alloc = _alloc_in_process(kb, pid, 16, PAGE_READWRITE)
     if not flag_alloc:
         print("[-] Flag alloc failed"); kb.close(); return False
-    _write_to_process(kb, pid, flag_alloc, b'\x00' * 32)
+    _write_to_process(kb, pid, flag_alloc, b'\x00' * 16)
 
-    # ── 10. Build DllMain shellcode (with VEH crash diagnostics) ──
+    # ── 10. Build DllMain shellcode ──
     entry_addr = image_alloc + pe.entry_rva
     kernel32.GetModuleHandleA.restype = ctypes.c_void_p
     kernel32.GetProcAddress.restype = ctypes.c_void_p
     kernel32.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     ntdll_mod = kernel32.GetModuleHandleA(b"ntdll.dll")
     rtl_add_ft = kernel32.GetProcAddress(ntdll_mod, b"RtlAddFunctionTable") if ntdll_mod else 0
-    rtl_add_veh = kernel32.GetProcAddress(ntdll_mod, b"RtlAddVectoredExceptionHandler") if ntdll_mod else 0
-    rtl_rem_veh = kernel32.GetProcAddress(ntdll_mod, b"RtlRemoveVectoredExceptionHandler") if ntdll_mod else 0
-
-    # Build VEH handler (captures exception code + address into flag area)
-    # Only records if: flag == 0xAA03 (we're in entry point call) AND same thread ID
-    veh = bytearray()
-    veh += b'\x48\x83\xEC\x28'                               # sub rsp, 0x28
-    veh += b'\x49\xBA' + struct.pack('<Q', flag_alloc)        # mov r10, flag_alloc
-    veh += b'\x41\x81\x3A\x03\xAA\x00\x00'                   # cmp dword [r10], 0xAA03
-    veh_jne_pos = len(veh)
-    veh += b'\x75\x00'                                        # jne .skip (fixup later)
-    veh += b'\x65\x8B\x14\x25\x48\x00\x00\x00'              # mov edx, gs:[0x48] ; current TID
-    veh += b'\x41\x39\x52\x10'                                # cmp [r10+0x10], edx
-    veh_jne2_pos = len(veh)
-    veh += b'\x75\x00'                                        # jne .skip (fixup later)
-    veh += b'\x4C\x8B\x19'                                   # mov r11, [rcx] ; EXCEPTION_RECORD*
-    veh += b'\x41\x8B\x13'                                   # mov edx, [r11] ; ExceptionCode
-    veh += b'\x4D\x8B\x43\x10'                               # mov r8, [r11+0x10] ; ExceptionAddress
-    veh += b'\x41\xC7\x02\xAD\xDE\x00\x00'                   # mov dword [r10], 0xDEAD
-    veh += b'\x41\x89\x52\x04'                                # mov [r10+4], edx
-    veh += b'\x4D\x89\x42\x08'                                # mov [r10+8], r8
-    veh_skip_target = len(veh)
-    veh[veh_jne_pos + 1] = veh_skip_target - (veh_jne_pos + 2)
-    veh[veh_jne2_pos + 1] = veh_skip_target - (veh_jne2_pos + 2)
-    veh += b'\x31\xC0'                                        # xor eax, eax (CONTINUE_SEARCH)
-    veh += b'\x48\x83\xC4\x28'                                # add rsp, 0x28
-    veh += b'\xC3'                                            # ret
 
     sc = bytearray()
-    sc += b'\x48\x83\xEC\x38'                               # sub rsp, 0x38
+    sc += b'\x48\x83\xEC\x28'                               # sub rsp, 0x28
 
-    # Store our thread ID at flag+0x10 (for VEH filtering)
-    sc += b'\x65\x8B\x04\x25\x48\x00\x00\x00'              # mov eax, gs:[0x48] ; TID from TEB
-    sc += b'\x48\xB9' + struct.pack('<Q', flag_alloc)        # mov rcx, flag_alloc
-    sc += b'\x89\x41\x10'                                    # mov [rcx+0x10], eax
-
-    # STAGE 1 (0xAA01): thread alive
+    # Signal "thread alive"
     sc += b'\x48\xB8' + struct.pack('<Q', flag_alloc)        # mov rax, flag
-    sc += b'\xC7\x00\x01\xAA\x00\x00'                       # mov dword [rax], 0xAA01
+    sc += b'\xC7\x00\xAA\xAA\x00\x00'                       # mov dword [rax], 0xAAAA
 
     # Register exception handlers: RtlAddFunctionTable(pdata, count, base)
     if pe.except_rva and pe.except_size and rtl_add_ft:
@@ -826,23 +636,6 @@ def kernel_inject(pid, dll_path):
         sc += b'\x48\xB8' + struct.pack('<Q', rtl_add_ft)    # mov rax, RtlAddFunctionTable
         sc += b'\xFF\xD0'                                     # call rax
 
-    # STAGE 2 (0xAA02): after RtlAddFunctionTable
-    sc += b'\x48\xB8' + struct.pack('<Q', flag_alloc)        # mov rax, flag
-    sc += b'\xC7\x00\x02\xAA\x00\x00'                       # mov dword [rax], 0xAA02
-
-    # Register VEH handler (crash diagnostics)
-    if rtl_add_veh:
-        sc += b'\xB9\x01\x00\x00\x00'                        # mov ecx, 1 (First=TRUE)
-        veh_rdx_fixup = len(sc)
-        sc += b'\x48\xBA' + b'\x00' * 8                      # mov rdx, <veh_addr> (placeholder)
-        sc += b'\x48\xB8' + struct.pack('<Q', rtl_add_veh)   # mov rax, RtlAddVectoredExceptionHandler
-        sc += b'\xFF\xD0'                                     # call rax
-        sc += b'\x48\x89\x44\x24\x20'                        # mov [rsp+0x20], rax ; save VEH handle
-
-    # STAGE 3 (0xAA03): about to call entry point
-    sc += b'\x48\xB8' + struct.pack('<Q', flag_alloc)        # mov rax, flag
-    sc += b'\xC7\x00\x03\xAA\x00\x00'                       # mov dword [rax], 0xAA03
-
     # Call DllMain(hinstDLL, DLL_PROCESS_ATTACH, NULL)
     sc += b'\x48\xB9' + struct.pack('<Q', image_alloc)       # mov rcx, hinstDLL
     sc += b'\x48\xC7\xC2\x01\x00\x00\x00'                   # mov rdx, 1
@@ -850,37 +643,19 @@ def kernel_inject(pid, dll_path):
     sc += b'\x48\xB8' + struct.pack('<Q', entry_addr)         # mov rax, DllMain
     sc += b'\xFF\xD0'                                         # call rax
 
-    # STAGE 4 (0x0001): DllMain returned OK
+    # Signal "DllMain returned"
     sc += b'\x48\xB8' + struct.pack('<Q', flag_alloc)        # mov rax, flag
     sc += b'\xC7\x00\x01\x00\x00\x00'                       # mov dword [rax], 1
-
-    # Remove VEH handler
-    if rtl_add_veh and rtl_rem_veh:
-        sc += b'\x48\x8B\x4C\x24\x20'                        # mov rcx, [rsp+0x20] ; VEH handle
-        sc += b'\x48\xB8' + struct.pack('<Q', rtl_rem_veh)   # mov rax, RtlRemoveVectoredExceptionHandler
-        sc += b'\xFF\xD0'                                     # call rax
-
-    sc += b'\x48\x83\xC4\x38'                                # add rsp, 0x38
+    sc += b'\x48\x83\xC4\x28'                                # add rsp, 0x28
     sc += b'\xC3'                                             # ret
 
-    # Append VEH handler after main shellcode
-    main_len = len(sc)
-    full_sc = sc + veh
-
-    print(f"[*] Shellcode: {len(full_sc)} bytes (main={main_len}, veh={len(veh)}), entry={entry_addr:#x}")
+    print(f"[*] Shellcode: {len(sc)} bytes, entry={entry_addr:#x}")
 
     # ── 11. Allocate shellcode + write trampoline to code cave ──
-    sc_alloc = _alloc_in_process(kb, pid, len(full_sc) + 64, PAGE_EXECUTE_READWRITE)
+    sc_alloc = _alloc_in_process(kb, pid, len(sc) + 64, PAGE_EXECUTE_READWRITE)
     if not sc_alloc:
         print("[-] Shellcode alloc failed"); kb.close(); return False
-
-    # Fix up VEH handler address now that we know sc_alloc
-    if rtl_add_veh:
-        veh_addr = sc_alloc + main_len
-        struct.pack_into('<Q', full_sc, veh_rdx_fixup + 2, veh_addr)
-        print(f"[*] VEH handler at {veh_addr:#x}")
-
-    _write_to_process(kb, pid, sc_alloc, bytes(full_sc))
+    _write_to_process(kb, pid, sc_alloc, bytes(sc))
     print(f"[*] Shellcode at {sc_alloc:#x}")
 
     # 14-byte trampoline: JMP qword ptr [rip+0] ; dq sc_alloc
@@ -937,29 +712,9 @@ def kernel_inject(pid, dll_path):
         kernel32.CloseHandle(hProc)
         return bytes(buf) if ok else None
 
-    marker = marker_path
-    log_file = log_path
-    alt_marker = puky_marker
-    alt_log = puky_log
-    EXC_NAMES = {
-        0xC0000005: "ACCESS_VIOLATION",
-        0xC0000096: "PRIVILEGED_INSTRUCTION",
-        0xC00000FD: "STACK_OVERFLOW",
-        0xC0000409: "STACK_BUFFER_OVERRUN (/GS cookie)",
-        0xC0000374: "HEAP_CORRUPTION",
-        0xC0000420: "ASSERTION_FAILURE",
-        0xC000001D: "ILLEGAL_INSTRUCTION",
-        0xC0000194: "POSSIBLE_DEADLOCK",
-        0xC0000602: "UNKNOWN_EXCEPTION",
-    }
-    STAGES = {
-        0xAA01: "STAGE 1: thread alive (before RtlAddFunctionTable)",
-        0xAA02: "STAGE 2: after RtlAddFunctionTable OK",
-        0xAA03: "STAGE 3: about to call entry point (_DllMainCRTStartup)",
-        1:      "STAGE 4: entry point returned OK!",
-        0xDEAD: "CRASH: exception caught!",
-    }
-    last_stage = 0
+    marker = r"C:\Users\Puky\Desktop\esp_dllmain.txt"
+    log_file = r"C:\Users\Puky\Desktop\esp_inject.log"
+    thread_alive = False
     success = False
     for i in range(100):
         time.sleep(0.2)
@@ -967,79 +722,37 @@ def kernel_inject(pid, dll_path):
         if not flag_data:
             continue
         flag_val = struct.unpack_from('<I', flag_data, 0)[0]
-        if flag_val != last_stage and flag_val in STAGES:
-            print(f"[*] {STAGES[flag_val]}")
-            last_stage = flag_val
-        if flag_val == 0xDEAD:
-            exc_code = struct.unpack_from('<I', flag_data, 4)[0]
-            exc_addr = struct.unpack_from('<Q', flag_data, 8)[0]
-            exc_name = EXC_NAMES.get(exc_code, f"0x{exc_code:08X}")
-            print(f"[!] Exception: {exc_name} ({exc_code:#010x})")
-            print(f"[!] Fault address: {exc_addr:#x}")
-            if image_alloc <= exc_addr < image_alloc + pe.size_of_image:
-                crash_rva = exc_addr - image_alloc
-                sec_name = "headers"
-                for sec in pe.sections:
-                    if sec['vrva'] <= crash_rva < sec['vrva'] + sec['vsize']:
-                        sec_name = sec['name']
-                        break
-                print(f"[!] CRASH IN MAPPED DLL: RVA={crash_rva:#x} section={sec_name}")
-            else:
-                for mod_name in [b"kernel32.dll", b"ntdll.dll", b"kernelbase.dll",
-                                 b"d3d11.dll", b"d3d12.dll", b"dxgi.dll"]:
-                    mod = kernel32.GetModuleHandleA(mod_name)
-                    if mod and mod <= exc_addr < mod + 0x200000:
-                        print(f"[!] Crash in {mod_name.decode()} + {exc_addr - mod:#x}")
-                        break
-                else:
-                    print(f"[!] Crash outside mapped DLL (system/game code)")
-            break
+        if flag_val == 0xAAAA and not thread_alive:
+            thread_alive = True
+            print("[*] Thread is ALIVE — DllMain executing...")
         if flag_val == 1:
+            print("[+] DllMain returned successfully!")
             success = True
             break
-        if os.path.isfile(marker) or os.path.isfile(alt_marker):
+        if os.path.isfile(marker):
             print("[+] DllMain marker found!")
             success = True
             break
 
-    if not success and flag_val != 0xDEAD:
+    if not success:
         flag_data = _read_flag()
         flag_val = struct.unpack_from('<I', flag_data, 0)[0] if flag_data else 0
         if flag_val == 0:
-            print("[-] Thread NEVER ran (flag=0) — ACE killed thread or thread never started")
-        elif flag_val == 0xDEAD:
-            exc_code = struct.unpack_from('<I', flag_data, 4)[0]
-            exc_addr = struct.unpack_from('<Q', flag_data, 8)[0]
-            exc_name = EXC_NAMES.get(exc_code, f"0x{exc_code:08X}")
-            print(f"[!] Exception: {exc_name} ({exc_code:#010x})")
-            print(f"[!] Fault address: {exc_addr:#x}")
-        elif flag_val in STAGES:
-            next_stage = {0xAA01: "RtlAddFunctionTable", 0xAA02: "pre-entry/VEH", 0xAA03: "entry point (_DllMainCRTStartup / DllMain)"}
-            where = next_stage.get(flag_val, "unknown")
-            print(f"[-] CRASHED at: {where} (last flag={flag_val:#x})")
-            print(f"    Last reached: {STAGES[flag_val]}")
+            print("[-] Thread NEVER ran (flag=0) — ACE killed thread")
+        elif flag_val == 0xAAAA:
+            print("[-] DllMain CRASHED or hung (flag=0xAAAA)")
         else:
             print(f"[-] Unknown flag: {flag_val:#x}")
-
-    # ── 13b. Fix overlay transparency (Windows 11) ──
-    if success:
-        _fix_overlay_transparency(kb, pid)
 
     # ── 14. Restore code cave ──
     kb.protect(pid, cave_page, 0x1000, PAGE_EXECUTE_READWRITE)
     _write_to_process(kb, pid, cave_addr, cave_orig)
     kb.protect(pid, cave_page, 0x1000, PAGE_EXECUTE_READ)
 
-    if os.path.isfile(log_file) or os.path.isfile(alt_log):
+    if os.path.isfile(log_file):
         print(f"[+] ESP log exists")
-        for lf in [log_file, alt_log]:
-            if os.path.isfile(lf):
-                print(f"    -> {lf}")
-    if os.path.isfile(marker) or os.path.isfile(alt_marker):
+    if os.path.isfile(marker):
         print(f"[+] DllMain marker confirmed")
-        for mf in [marker, alt_marker]:
-            if os.path.isfile(mf):
-                print(f"    -> {mf}")
 
     # Cleanup
     kb.free(pid, flag_alloc)
@@ -1051,22 +764,31 @@ def kernel_inject(pid, dll_path):
 def main():
     parser = argparse.ArgumentParser(description="Kernel-assisted DLL Injector")
     parser.add_argument("--pid", type=int, default=0)
-    parser.add_argument("--dll", default="esp_inject.dll")
+    parser.add_argument("--dll", default="gotohack_dec.dll")
+    parser.add_argument("--target", choices=["discord", "game"], default="discord")
     args = parser.parse_args()
 
-    pid = args.pid or find_game_pid()
-    if not pid:
-        print("[-] Delta Force process not found")
-        sys.exit(1)
+    if args.pid:
+        pid = args.pid
+    elif args.target == "discord":
+        pid = find_discord_pid()
+        if not pid:
+            print("[-] Discord not found — make sure Discord is running")
+            sys.exit(1)
+    else:
+        pid = find_game_pid()
+        if not pid:
+            print("[-] Delta Force process not found")
+            sys.exit(1)
 
-    print(f"[*] Target PID: {pid}")
+    print(f"[*] Target: {args.target} (PID {pid})")
     print(f"[*] DLL: {os.path.abspath(args.dll)}")
-    print(f"[*] Method: Manual map (no LoadLibraryA, no image callbacks)")
+    print(f"[*] Method: Manual map (kernel SHM)")
     print()
 
     if kernel_inject(pid, args.dll):
         print()
-        print("[+] ESP overlay active — press END in-game to unload")
+        print("[+] ESP overlay active — Discord overlay mode")
     else:
         print()
         print("[-] Injection failed")

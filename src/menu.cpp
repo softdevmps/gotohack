@@ -1,5 +1,6 @@
 #include "menu.h"
 #include "hook.h"
+#include "aimbot.h"
 #include <Windows.h>
 #include <cstdio>
 #include <algorithm>
@@ -12,14 +13,7 @@ ESPConfig g_config;
 // ── Config path ──
 
 static const char* GetConfigPath() {
-    static char path[MAX_PATH] = {};
-    if (!path[0]) {
-        if (GetEnvironmentVariableA("USERPROFILE", path, MAX_PATH))
-            strcat_s(path, "\\Desktop\\esp_config.ini");
-        else
-            strcpy_s(path, "C:\\Users\\Mauri\\Desktop\\esp_config.ini");
-    }
-    return path;
+    return "C:\\Users\\Puky\\Desktop\\DriverOrchestrator\\df\\LoaderV2\\injectable\\esp_config.ini";
 }
 
 void SaveConfig() {
@@ -47,6 +41,17 @@ void SaveConfig() {
     fprintf(f, "distance=0x%06X\n", g_config.col_distance);
     fprintf(f, "snapline=0x%06X\n", g_config.col_snapline);
 
+    Aimbot* ab = GetAimbot();
+    if (ab) {
+        fprintf(f, "\n[aimbot]\n");
+        fprintf(f, "enabled=%d\n",     ab->config.enabled);
+        fprintf(f, "fov=%.1f\n",       ab->config.fov);
+        fprintf(f, "smooth=%.1f\n",    ab->config.smooth);
+        fprintf(f, "fov_circle=%d\n",  ab->config.showFovCircle);
+        fprintf(f, "key=0x%02X\n",     ab->config.aimKey);
+        fprintf(f, "hold_mode=%d\n",   ab->config.holdMode);
+    }
+
     fclose(f);
 }
 
@@ -55,13 +60,14 @@ void LoadConfig() {
     fopen_s(&f, GetConfigPath(), "r");
     if (!f) return;
 
-    int section = 0; // 0=none, 1=features, 2=colors
+    int section = 0; // 0=none, 1=features, 2=colors, 3=aimbot
     char line[256];
     while (fgets(line, sizeof(line), f)) {
         if (strstr(line, "[features]")) { section = 1; continue; }
         if (strstr(line, "[colors]"))   { section = 2; continue; }
+        if (strstr(line, "[aimbot]"))   { section = 3; continue; }
 
-        int val; unsigned int hex;
+        int val; unsigned int hex; float fval;
         if (section == 1) {
             if (sscanf_s(line, "box=%d", &val) == 1)        g_config.show_box = val != 0;
             if (sscanf_s(line, "skeleton=%d", &val) == 1)    g_config.show_skeleton = val != 0;
@@ -80,6 +86,16 @@ void LoadConfig() {
             if (sscanf_s(line, "name=0x%X", &hex) == 1)      g_config.col_name = hex;
             if (sscanf_s(line, "distance=0x%X", &hex) == 1)  g_config.col_distance = hex;
             if (sscanf_s(line, "snapline=0x%X", &hex) == 1)  g_config.col_snapline = hex;
+        } else if (section == 3) {
+            Aimbot* ab = GetAimbot();
+            if (ab) {
+                if (sscanf_s(line, "enabled=%d", &val) == 1)     ab->config.enabled = val != 0;
+                if (sscanf_s(line, "fov=%f", &fval) == 1)        ab->config.fov = fval;
+                if (sscanf_s(line, "smooth=%f", &fval) == 1)     ab->config.smooth = fval;
+                if (sscanf_s(line, "fov_circle=%d", &val) == 1)  ab->config.showFovCircle = val != 0;
+                if (sscanf_s(line, "key=0x%X", &hex) == 1)       ab->config.aimKey = (int)hex;
+                if (sscanf_s(line, "hold_mode=%d", &val) == 1)   ab->config.holdMode = val != 0;
+            }
         }
     }
     fclose(f);
@@ -145,13 +161,27 @@ const wchar_t* MenuRenderer::PresetName(uint32_t col) {
 
 // ── Menu items definition ──
 
-enum ItemType { TOGGLE, COLOR, SEPARATOR, HEADER };
+enum ItemType { TOGGLE, COLOR, SEPARATOR, HEADER, AIM_TOGGLE, AIM_FLOAT, AIM_KEY, AIM_MODE };
 
 struct MenuItem {
     const wchar_t* label;
     ItemType type;
     int data_index;
+    float step = 0, lo = 0, hi = 0;
 };
+
+struct KeyPreset { int vk; const wchar_t* name; };
+static const KeyPreset KEY_PRESETS[] = {
+    {0x02, L"RMB"},
+    {0x01, L"LMB"},
+    {0x05, L"Mouse4"},
+    {0x06, L"Mouse5"},
+    {0xA0, L"LShift"},
+    {0xA2, L"LCtrl"},
+    {0xA4, L"LAlt"},
+    {0x14, L"CapsLk"},
+};
+static constexpr int NUM_KEY_PRESETS = sizeof(KEY_PRESETS) / sizeof(KEY_PRESETS[0]);
 
 static bool* TogglePtr(int idx) {
     switch (idx) {
@@ -181,26 +211,73 @@ static uint32_t* ColorPtr(int idx) {
     }
 }
 
+static bool* AimTogglePtr(int idx) {
+    Aimbot* ab = GetAimbot();
+    if (!ab) return nullptr;
+    switch (idx) {
+    case 0: return &ab->config.enabled;
+    case 1: return &ab->config.showFovCircle;
+    default: return nullptr;
+    }
+}
+
+static float* AimFloatPtr(int idx) {
+    Aimbot* ab = GetAimbot();
+    if (!ab) return nullptr;
+    switch (idx) {
+    case 0: return &ab->config.fov;
+    case 1: return &ab->config.smooth;
+    default: return nullptr;
+    }
+}
+
+static int KeyPresetIndex(int vk) {
+    for (int i = 0; i < NUM_KEY_PRESETS; i++)
+        if (KEY_PRESETS[i].vk == vk) return i;
+    return 0;
+}
+
+static int CycleKey(int vk, int dir) {
+    int idx = KeyPresetIndex(vk) + dir;
+    if (idx < 0) idx = NUM_KEY_PRESETS - 1;
+    if (idx >= NUM_KEY_PRESETS) idx = 0;
+    return KEY_PRESETS[idx].vk;
+}
+
+static const wchar_t* KeyName(int vk) {
+    for (int i = 0; i < NUM_KEY_PRESETS; i++)
+        if (KEY_PRESETS[i].vk == vk) return KEY_PRESETS[i].name;
+    return L"???";
+}
+
 static const MenuItem ITEMS[] = {
-    {L"FEATURES",       HEADER,    -1},
-    {L"Box",            TOGGLE,     0},
-    {L"Skeleton",       TOGGLE,     1},
-    {L"Info",           TOGGLE,     2},
-    {L"HP Bar",         TOGGLE,     3},
-    {L"Radar",          TOGGLE,     4},
-    {L"Dead/Extract",   TOGGLE,     5},
-    {L"Equipment",      TOGGLE,     6},
-    {L"Weapon",         TOGGLE,     7},
-    {L"Glow Effect",    TOGGLE,     8},
-    {L"Snap Lines",     TOGGLE,     9},
-    {L"Head Dot",       TOGGLE,    10},
-    {L"",               SEPARATOR, -1},
-    {L"COLORS",         HEADER,    -1},
-    {L"Box",            COLOR,      0},
-    {L"Skeleton",       COLOR,      1},
-    {L"Name",           COLOR,      2},
-    {L"Distance",       COLOR,      3},
-    {L"Snap Line",      COLOR,      4},
+    {L"FEATURES",       HEADER,     -1},
+    {L"Box",            TOGGLE,      0},
+    {L"Skeleton",       TOGGLE,      1},
+    {L"Info",           TOGGLE,      2},
+    {L"HP Bar",         TOGGLE,      3},
+    {L"Radar",          TOGGLE,      4},
+    {L"Dead/Extract",   TOGGLE,      5},
+    {L"Equipment",      TOGGLE,      6},
+    {L"Weapon",         TOGGLE,      7},
+    {L"Glow Effect",    TOGGLE,      8},
+    {L"Snap Lines",     TOGGLE,      9},
+    {L"Head Dot",       TOGGLE,     10},
+    {L"",               SEPARATOR,  -1},
+    {L"COLORS",         HEADER,     -1},
+    {L"Box",            COLOR,       0},
+    {L"Skeleton",       COLOR,       1},
+    {L"Name",           COLOR,       2},
+    {L"Distance",       COLOR,       3},
+    {L"Snap Line",      COLOR,       4},
+    {L"",               SEPARATOR,  -1},
+    {L"AIMBOT",         HEADER,     -1},
+    {L"Aim Enabled",    AIM_TOGGLE,  0},
+    {L"Aim Key",        AIM_KEY,     0},
+    {L"Aim Mode",       AIM_MODE,    0},
+    {L"Aim FOV",        AIM_FLOAT,   0, 0.5f, 1.0f, 30.0f},
+    {L"Aim Smooth",     AIM_FLOAT,   1, 0.5f, 1.0f, 15.0f},
+    {L"FOV Circle",     AIM_TOGGLE,  1},
 };
 static constexpr int ITEM_COUNT = sizeof(ITEMS) / sizeof(ITEMS[0]);
 
@@ -235,6 +312,31 @@ void MenuRenderer::HandleInput() {
         if (p) {
             if (KeyPressed(VK_LEFT))  { *p = CycleColor(*p, -1); changed = true; }
             if (KeyPressed(VK_RIGHT)) { *p = CycleColor(*p, +1); changed = true; }
+        }
+    } else if (item.type == AIM_TOGGLE) {
+        if (KeyPressed(VK_LEFT) || KeyPressed(VK_RIGHT) || KeyPressed(VK_RETURN)) {
+            bool* p = AimTogglePtr(item.data_index);
+            if (p) { *p = !*p; changed = true; }
+        }
+    } else if (item.type == AIM_KEY) {
+        Aimbot* ab = GetAimbot();
+        if (ab) {
+            if (KeyPressed(VK_LEFT))  { ab->config.aimKey = CycleKey(ab->config.aimKey, -1); changed = true; }
+            if (KeyPressed(VK_RIGHT)) { ab->config.aimKey = CycleKey(ab->config.aimKey, +1); changed = true; }
+        }
+    } else if (item.type == AIM_MODE) {
+        Aimbot* ab = GetAimbot();
+        if (ab) {
+            if (KeyPressed(VK_LEFT) || KeyPressed(VK_RIGHT) || KeyPressed(VK_RETURN)) {
+                ab->config.holdMode = !ab->config.holdMode;
+                changed = true;
+            }
+        }
+    } else if (item.type == AIM_FLOAT) {
+        float* p = AimFloatPtr(item.data_index);
+        if (p) {
+            if (KeyPressed(VK_LEFT))  { *p = (std::max)(item.lo, *p - item.step); changed = true; }
+            if (KeyPressed(VK_RIGHT)) { *p = (std::min)(item.hi, *p + item.step); changed = true; }
         }
     }
     if (changed) SaveConfig();
@@ -341,12 +443,10 @@ void MenuRenderer::Render(ID2D1RenderTarget* rt) {
         } else if (item.type == COLOR) {
             uint32_t* val = ColorPtr(item.data_index);
             if (val) {
-                // Color swatch
                 auto swatch = GetBrush(rt, *val, 0.9f);
                 if (swatch) rt->FillRectangle(
                     {mx + 160, ry + 5, mx + 174, ry + row_h - 5}, swatch);
 
-                // Color name
                 const wchar_t* name = PresetName(*val);
                 auto name_br = GetBrush(rt, 0xCCCCDD, is_sel ? 0.9f : 0.5f);
                 if (name_br) {
@@ -354,7 +454,67 @@ void MenuRenderer::Render(ID2D1RenderTarget* rt) {
                     rt->DrawText(name, (UINT32)wcslen(name), m_font, r, name_br);
                 }
 
-                // Arrows when selected
+                if (is_sel) {
+                    auto arr = GetBrush(rt, 0x00EEFF, 0.6f);
+                    if (arr) {
+                        D2D1_RECT_F rl = {mx + 148, ry, mx + 158, ry + row_h};
+                        rt->DrawText(L"\x25C0", 1, m_font, rl, arr);
+                        D2D1_RECT_F rr = {mx + mw - 20, ry, mx + mw - 6, ry + row_h};
+                        rt->DrawText(L"\x25B6", 1, m_font, rr, arr);
+                    }
+                }
+            }
+        } else if (item.type == AIM_TOGGLE) {
+            bool* val = AimTogglePtr(item.data_index);
+            if (val) {
+                bool on = *val;
+                auto val_br = GetBrush(rt, on ? 0x44FF88 : 0xFF4455, is_sel ? 1.0f : 0.7f);
+                const wchar_t* txt = on ? L"ON" : L"OFF";
+                if (val_br) {
+                    D2D1_RECT_F r = {mx + 160, ry, mx + mw - pad, ry + row_h};
+                    rt->DrawText(txt, (UINT32)wcslen(txt), m_font, r, val_br);
+                }
+            }
+        } else if (item.type == AIM_KEY) {
+            Aimbot* ab = GetAimbot();
+            if (ab) {
+                const wchar_t* kn = KeyName(ab->config.aimKey);
+                auto val_br = GetBrush(rt, 0x00EEFF, is_sel ? 1.0f : 0.7f);
+                if (val_br) {
+                    D2D1_RECT_F r = {mx + 160, ry, mx + mw - pad, ry + row_h};
+                    rt->DrawText(kn, (UINT32)wcslen(kn), m_font, r, val_br);
+                }
+                if (is_sel) {
+                    auto arr = GetBrush(rt, 0x00EEFF, 0.6f);
+                    if (arr) {
+                        D2D1_RECT_F rl = {mx + 148, ry, mx + 158, ry + row_h};
+                        rt->DrawText(L"\x25C0", 1, m_font, rl, arr);
+                        D2D1_RECT_F rr = {mx + mw - 20, ry, mx + mw - 6, ry + row_h};
+                        rt->DrawText(L"\x25B6", 1, m_font, rr, arr);
+                    }
+                }
+            }
+        } else if (item.type == AIM_MODE) {
+            Aimbot* ab = GetAimbot();
+            if (ab) {
+                const wchar_t* mode = ab->config.holdMode ? L"Hold" : L"Toggle";
+                uint32_t mc = ab->config.holdMode ? 0xFF9944 : 0x44FF88;
+                auto val_br = GetBrush(rt, mc, is_sel ? 1.0f : 0.7f);
+                if (val_br) {
+                    D2D1_RECT_F r = {mx + 160, ry, mx + mw - pad, ry + row_h};
+                    rt->DrawText(mode, (UINT32)wcslen(mode), m_font, r, val_br);
+                }
+            }
+        } else if (item.type == AIM_FLOAT) {
+            float* val = AimFloatPtr(item.data_index);
+            if (val) {
+                wchar_t buf[16];
+                swprintf_s(buf, L"%.1f", *val);
+                auto val_br = GetBrush(rt, 0x00EEFF, is_sel ? 1.0f : 0.7f);
+                if (val_br) {
+                    D2D1_RECT_F r = {mx + 160, ry, mx + mw - pad, ry + row_h};
+                    rt->DrawText(buf, (UINT32)wcslen(buf), m_font, r, val_br);
+                }
                 if (is_sel) {
                     auto arr = GetBrush(rt, 0x00EEFF, 0.6f);
                     if (arr) {

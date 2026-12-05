@@ -70,31 +70,76 @@ bool GameReader::IsUObject(uintptr_t p) {
 
 std::vector<uintptr_t> GameReader::FindGObjects(const char* cls_contains, bool no_cdo) {
     uintptr_t gp = base + off::GOBJECTS;
-    uintptr_t items = R64(gp);
-    uint32_t count = R32(gp + off::GOBJECTS_COUNT);
-    if (!IsValid(items) || count == 0 || count > 2000000) return {};
+    uintptr_t chunkArray = R64(gp);
+    if (!IsValid(chunkArray)) return {};
+
+    static bool diag_done = false;
+    if (!diag_done) {
+        diag_done = true;
+        Log("GObjects diag: gp=0x%llx chunkArray=0x%llx", (unsigned long long)gp, (unsigned long long)chunkArray);
+        for (int d = 0; d <= 0x20; d += 4)
+            Log("  gp+0x%x = 0x%08x", d, R32(gp + d));
+        uint64_t v8 = R64(gp + 8);
+        uint64_t v10 = R64(gp + 0x10);
+        Log("  gp+0x8 (64bit) = 0x%llx", (unsigned long long)v8);
+        Log("  gp+0x10 (64bit) = 0x%llx", (unsigned long long)v10);
+    }
+
+    int numChunks = 0;
+    int gaps = 0;
+    for (int c = 0; c < 256; c++) {
+        uintptr_t cp = R64(chunkArray + (uintptr_t)c * 8);
+        if (IsValid(cp)) { numChunks = c + 1; gaps = 0; }
+        else if (numChunks > 0) { gaps++; if (gaps > 3) break; }
+    }
+    if (numChunks == 0) return {};
+
+    constexpr uint32_t ITEMS_PER_CHUNK = 65536;
+    constexpr uint32_t MAX_TOTAL = 300000;
+    uint32_t totalScanned = 0;
 
     std::vector<uintptr_t> results;
     cls_cache.clear();
 
-    for (uint32_t i = 0; i < count; i++) {
-        uintptr_t obj = R64(items + (uintptr_t)i * off::GOBJECTS_STRIDE);
-        if (!IsValid(obj)) continue;
+    for (int ci = 0; ci < numChunks; ci++) {
+        uintptr_t chunkPtr = R64(chunkArray + (uintptr_t)ci * 8);
+        if (!IsValid(chunkPtr)) continue;
 
-        uintptr_t cls = R64(obj + off::UOBJECT_CLASS);
-        if (!IsValid(cls)) continue;
+        constexpr uint32_t BATCH = 512;
+        uint8_t buf[BATCH * off::GOBJECTS_STRIDE];
+        uint32_t consecutive_null = 0;
 
-        auto it = cls_cache.find(cls);
-        if (it == cls_cache.end())
-            it = cls_cache.emplace(cls, ObjName(cls)).first;
+        bool chunk_done = false;
+        for (uint32_t start = 0; start < ITEMS_PER_CHUNK && !chunk_done; start += BATCH) {
+            uint32_t n = ((ITEMS_PER_CHUNK - start) < BATCH) ? (ITEMS_PER_CHUNK - start) : BATCH;
+            uint32_t bytes = n * off::GOBJECTS_STRIDE;
+            if (!ReadBytes(chunkPtr + (uintptr_t)start * off::GOBJECTS_STRIDE, buf, bytes)) break;
 
-        if (it->second.find(cls_contains) != std::string::npos) {
-            if (no_cdo) {
-                std::string on = ObjName(obj);
-                if (on.find(XS("Default__")) != std::string::npos) continue;
+            for (uint32_t j = 0; j < n; j++) {
+                uintptr_t obj;
+                memcpy(&obj, buf + j * off::GOBJECTS_STRIDE, 8);
+                if (!IsValid(obj)) { consecutive_null++; if (consecutive_null > 2048) { chunk_done = true; break; } continue; }
+                consecutive_null = 0;
+
+                uintptr_t cls = R64(obj + off::UOBJECT_CLASS);
+                if (!IsValid(cls)) continue;
+
+                auto it = cls_cache.find(cls);
+                if (it == cls_cache.end())
+                    it = cls_cache.emplace(cls, ObjName(cls)).first;
+
+                if (it->second.find(cls_contains) != std::string::npos) {
+                    if (no_cdo) {
+                        std::string on = ObjName(obj);
+                        if (on.find(XS("Default__")) != std::string::npos) continue;
+                    }
+                    results.push_back(obj);
+                }
             }
-            results.push_back(obj);
+            totalScanned += n;
+            if (totalScanned >= MAX_TOTAL) { chunk_done = true; break; }
         }
+        if (totalScanned >= MAX_TOTAL) break;
     }
     return results;
 }
@@ -107,19 +152,42 @@ void GameReader::FindGISC() {
 }
 
 void GameReader::WalkChain() {
-    if (!gisc) return;
-    uintptr_t gi = R64(gisc + off::GISC_TO_GI);
-    if (!IsUObject(gi)) return;
-    uintptr_t la = R64(gi + off::GI_TO_LP_ARRAY);
-    int32_t lc = (int32_t)R32(gi + off::GI_TO_LP_ARRAY + 8);
-    if (!IsValid(la) || lc < 1) return;
-    uintptr_t lp = R64(la);
-    if (!IsUObject(lp)) return;
-    uintptr_t pc = R64(lp + off::LP_TO_PC);
-    if (!IsUObject(pc)) return;
-    local_pc   = pc;
-    local_pawn = R64(pc + off::PC_TO_PAWN);
-    local_ps   = R64(pc + off::PC_TO_PS);
+    bool gisc_ok = false;
+    if (gisc) {
+        uintptr_t gi = R64(gisc + off::GISC_TO_GI);
+        if (IsUObject(gi)) {
+            uintptr_t la = R64(gi + off::GI_TO_LP_ARRAY);
+            int32_t lc = (int32_t)R32(gi + off::GI_TO_LP_ARRAY + 8);
+            if (IsValid(la) && lc >= 1) {
+                uintptr_t lp = R64(la);
+                if (IsUObject(lp)) {
+                    uintptr_t pc = R64(lp + off::LP_TO_PC);
+                    if (IsUObject(pc)) {
+                        local_pc   = pc;
+                        local_pawn = R64(pc + off::PC_TO_PAWN);
+                        local_ps   = R64(pc + off::PC_TO_PS);
+                        gisc_ok = true;
+                    }
+                }
+            }
+        }
+    }
+    if (gisc_ok) return;
+
+    auto pcs = FindGObjects(XS("PlayerController").c_str());
+    for (auto pc : pcs) {
+        std::string cn = ClassName(pc);
+        if (cn.find(XS("PlayerController")) == std::string::npos) continue;
+        if (cn.find(XS("Spectator")) != std::string::npos) continue;
+        uintptr_t ps = R64(pc + off::PC_TO_PS);
+        if (!IsUObject(ps)) continue;
+        local_pc   = pc;
+        local_pawn = R64(pc + off::PC_TO_PAWN);
+        local_ps   = ps;
+        Log("WalkChain: PC fallback 0x%llX cls=%s", pc, cn.c_str());
+        return;
+    }
+    Log("WalkChain: no PC found");
 }
 
 void GameReader::FindGameState() {
@@ -129,16 +197,129 @@ void GameReader::FindGameState() {
         std::string cn = ClassName(c);
         if (cn.find(XS("Component")) != std::string::npos) continue;
         if (cn.find(XS("SafeHouse")) != std::string::npos) continue;
-        uintptr_t pp = R64(c + off::GS_PLAYERARRAY);
-        int32_t pc = (int32_t)R32(c + off::GS_PLAYERARRAY + 8);
-        if (!IsValid(pp) || pc < 2 || pc > 200) continue;
-        for (int i = 0; i < pc; i++) {
-            if (R64(pp + (uintptr_t)i * 8) == local_ps) {
-                gs = c;
+        for (uint32_t off_pa = 0x370; off_pa <= 0x3b0; off_pa += 8) {
+            uintptr_t pp = R64(c + off_pa);
+            int32_t pc = (int32_t)R32(c + off_pa + 8);
+            if (!IsValid(pp) || pc < 2 || pc > 200) continue;
+            for (int i = 0; i < pc; i++) {
+                if (R64(pp + (uintptr_t)i * 8) == local_ps) {
+                    gs = c;
+                    Log("FindGameState: 0x%llX players=%d off=0x%X", c, pc, off_pa);
+                    return;
+                }
+            }
+        }
+    }
+    Log("FindGameState: not found (cands=%d)", (int)cands.size());
+}
+
+// ── Level-based discovery (Dec 2026 — gameplay actors hidden from GObjects) ──
+
+void GameReader::FindLevel() {
+    level = 0;
+
+    if (IsUObject(local_pawn)) {
+        uintptr_t lvl = R64(local_pawn + off::ACTOR_LEVEL);
+        if (IsValid(lvl)) {
+            uintptr_t ap = R64(lvl + off::LEVEL_ACTORS);
+            int32_t ac = (int32_t)R32(lvl + off::LEVEL_ACTORS + 8);
+            if (IsValid(ap) && ac > 10 && ac < 10000) {
+                level = lvl;
+                Log("FindLevel: from pawn 0x%llX actors=%d", lvl, ac);
                 return;
             }
         }
     }
+
+    std::string comp_queries[] = {XS("SOLCharacterEquip"), XS("CharacterAudio"), XS("InventoryManager")};
+    for (auto& name : comp_queries) {
+        auto comps = FindGObjects(name.c_str());
+        for (auto comp : comps) {
+            uintptr_t character = R64(comp + off::UOBJECT_OUTER);
+            if (!IsUObject(character)) continue;
+            uintptr_t lvl = R64(character + off::ACTOR_LEVEL);
+            if (!IsValid(lvl)) continue;
+            uintptr_t ap = R64(lvl + off::LEVEL_ACTORS);
+            int32_t ac = (int32_t)R32(lvl + off::LEVEL_ACTORS + 8);
+            if (IsValid(ap) && ac > 10 && ac < 10000) {
+                level = lvl;
+                Log("FindLevel: from %s comp outer 0x%llX actors=%d", name.c_str(), lvl, ac);
+                return;
+            }
+        }
+    }
+    Log("FindLevel: not found");
+}
+
+void GameReader::FindGameStateFromLevel() {
+    gs = 0;
+    if (!level) return;
+
+    uintptr_t ap = R64(level + off::LEVEL_ACTORS);
+    int32_t count = (int32_t)R32(level + off::LEVEL_ACTORS + 8);
+    if (!IsValid(ap) || count < 1 || count > 10000) return;
+
+    constexpr int BATCH = 512;
+    for (int start = 0; start < count; start += BATCH) {
+        int n = ((count - start) < BATCH) ? (count - start) : BATCH;
+        uint8_t buf[BATCH * 8];
+        if (!ReadBytes(ap + (uintptr_t)start * 8, buf, n * 8)) break;
+
+        for (int j = 0; j < n; j++) {
+            uintptr_t actor;
+            memcpy(&actor, buf + j * 8, 8);
+            if (!IsUObject(actor)) continue;
+
+            std::string cn = ClassName(actor);
+            if (cn.find(XS("GameState")) == std::string::npos) continue;
+            if (cn.find(XS("Component")) != std::string::npos) continue;
+
+            uintptr_t pp = R64(actor + off::GS_PLAYERARRAY);
+            int32_t pc = (int32_t)R32(actor + off::GS_PLAYERARRAY + 8);
+            if (IsValid(pp) && pc >= 2 && pc <= 200) {
+                gs = actor;
+                Log("FindGameStateFromLevel: 0x%llX cls=%s players=%d", actor, cn.c_str(), pc);
+                return;
+            }
+        }
+    }
+    Log("FindGameStateFromLevel: not found (%d actors)", count);
+}
+
+void GameReader::FindCameraManagerFromLevel() {
+    cam_mgr = 0;
+    if (!level) return;
+
+    uintptr_t ap = R64(level + off::LEVEL_ACTORS);
+    int32_t count = (int32_t)R32(level + off::LEVEL_ACTORS + 8);
+    if (!IsValid(ap) || count < 1 || count > 10000) return;
+
+    constexpr int BATCH = 512;
+    for (int start = 0; start < count; start += BATCH) {
+        int n = ((count - start) < BATCH) ? (count - start) : BATCH;
+        uint8_t buf[BATCH * 8];
+        if (!ReadBytes(ap + (uintptr_t)start * 8, buf, n * 8)) break;
+
+        for (int j = 0; j < n; j++) {
+            uintptr_t actor;
+            memcpy(&actor, buf + j * 8, 8);
+            if (!IsUObject(actor)) continue;
+
+            std::string cn = ClassName(actor);
+            if (cn.find(XS("PlayerCameraManager")) == std::string::npos) continue;
+
+            float px = RF(actor + off::CACHE_POV);
+            float py = RF(actor + off::CACHE_POV + 4);
+            float pz = RF(actor + off::CACHE_POV + 8);
+            if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz) &&
+                (fabsf(px) > 100 || fabsf(py) > 100 || fabsf(pz) > 100)) {
+                cam_mgr = actor;
+                Log("FindCameraManagerFromLevel: 0x%llX", actor);
+                return;
+            }
+        }
+    }
+    Log("FindCameraManagerFromLevel: not found (%d actors)", count);
 }
 
 void GameReader::FindCameraManager() {
@@ -181,7 +362,12 @@ uintptr_t GameReader::FindPawn(uintptr_t ps) {
 }
 
 void GameReader::FindMeshForPawn(uintptr_t pawn) {
-    if (mesh_cache.count(pawn)) return;
+    auto cached = mesh_cache.find(pawn);
+    if (cached != mesh_cache.end()) {
+        if (IsUObject(cached->second) && R64(cached->second + off::UOBJECT_OUTER) == pawn)
+            return;
+        mesh_cache.erase(cached);
+    }
     uint8_t dump[0x800];
     if (!ReadBytes(pawn, dump, sizeof(dump))) return;
     for (uint32_t off_v = 0; off_v + 7 < sizeof(dump); off_v += 8) {
@@ -215,7 +401,10 @@ void GameReader::ScanMeshesGObjects() {
             found++;
         }
     }
-    Log("ScanMeshesGObjects: scanned %d objects, matched %d pawns", (int)meshes.size(), found);
+    static int mesh_scan_count = 0;
+    if (mesh_scan_count < 5)
+        Log("ScanMeshesGObjects: scanned %d objects, matched %d pawns", (int)meshes.size(), found);
+    mesh_scan_count++;
 }
 
 // ── Scanning ──
@@ -261,7 +450,7 @@ void GameReader::ScanPlayers() {
     }
 
     for (auto it = persistent_players.begin(); it != persistent_players.end(); ) {
-        if (now - it->second.last_seen > 60.0f)
+        if (now - it->second.last_seen > 15.0f)
             it = persistent_players.erase(it);
         else
             ++it;
@@ -320,11 +509,15 @@ void GameReader::RefreshPlayers() {
                 p.stale_mesh = 0;
             }
         }
+        if (p.pawn && p.mesh) {
+            if (!IsUObject(p.mesh) || R64(p.mesh + off::UOBJECT_OUTER) != p.pawn) {
+                mesh_cache.erase(p.pawn);
+                p.mesh = 0;
+            }
+        }
         if (p.pawn && !p.mesh) {
+            FindMeshForPawn(p.pawn);
             auto mit = mesh_cache.find(p.pawn);
-            if (mit != mesh_cache.end()) p.mesh = mit->second;
-            else FindMeshForPawn(p.pawn);
-            mit = mesh_cache.find(p.pawn);
             if (mit != mesh_cache.end()) p.mesh = mit->second;
         }
         if (p.stale_pawn && !IsUObject(p.stale_pawn)) {
@@ -334,7 +527,7 @@ void GameReader::RefreshPlayers() {
     }
 
     for (auto it = persistent_players.begin(); it != persistent_players.end(); ) {
-        if (now - it->second.last_seen > 60.0f)
+        if (now - it->second.last_seen > 15.0f)
             it = persistent_players.erase(it);
         else
             ++it;
@@ -348,6 +541,8 @@ void GameReader::RefreshPlayers() {
 // ── Full scan ──
 
 void GameReader::FullScan() {
+    last_full_scan = Now();
+
     FindGISC();
     WalkChain();
     if (!IsUObject(local_pc)) {
@@ -356,16 +551,38 @@ void GameReader::FullScan() {
         camera_ok = false;
         return;
     }
-    FindGameState();
+
+    FindLevel();
+    if (level) {
+        FindGameStateFromLevel();
+        if (!gs)
+            FindGameState();
+    } else {
+        FindGameState();
+    }
+
     if (!gs) {
         players.clear();
         persistent_players.clear();
         camera_ok = false;
         return;
     }
+    if (gs != prev_gs) {
+        Log("Match transition (gs 0x%llx -> 0x%llx), resetting",
+            (unsigned long long)prev_gs, (unsigned long long)gs);
+        persistent_players.clear();
+        mesh_cache.clear();
+        tea_key_cache.clear();
+        prev_gs = gs;
+    }
     ScanPlayers();
     ScanMeshesGObjects();
-    FindCameraManager();
+
+    if (level)
+        FindCameraManagerFromLevel();
+    if (!cam_mgr)
+        FindCameraManager();
+
     UpdateVitals();
     UpdateEquipment();
     last_full_scan = Now();
@@ -432,12 +649,14 @@ uint64_t GameReader::DeriveTeaKey(const uint8_t* descriptor) {
     return key;
 }
 
+
 // ── Camera ──
 
 void GameReader::UpdateCamera() {
     camera_ok = false;
     if (!cam_mgr || !IsUObject(cam_mgr)) {
-        FindCameraManager();
+        if (level) FindCameraManagerFromLevel();
+        if (!cam_mgr) FindCameraManager();
         if (!cam_mgr) return;
     }
     uintptr_t pov = cam_mgr + off::CACHE_POV;
@@ -462,7 +681,7 @@ void GameReader::UpdateCamera() {
 
 // ── Positions (direct read from mesh CTW, TEA-encrypted) ──
 
-static Vec3 ReadPosition(uintptr_t component, uintptr_t base_addr, GameReader* self) {
+Vec3 GameReader::ReadPosition(uintptr_t component) {
     uint8_t desc[4];
     if (!ReadBytes(component + off::WORLD_DESCRIPTOR, desc, 4)) return {};
     bool encrypted = desc[3] & 1;
@@ -479,7 +698,7 @@ static Vec3 ReadPosition(uintptr_t component, uintptr_t base_addr, GameReader* s
     if (encrypted) {
         uint64_t key = 0;
         for (int attempt = 0; attempt < 3 && !key; attempt++)
-            key = self->DeriveTeaKey(desc);
+            key = DeriveTeaKey(desc);
         if (!key) return {};
         uint8_t block[8];
         memcpy(block, ctw + 16, 8);
@@ -498,43 +717,65 @@ static Vec3 ReadPosition(uintptr_t component, uintptr_t base_addr, GameReader* s
     return {x, y, z};
 }
 
+static Vec3 ReadCapsulePosition(uintptr_t capsule) {
+    float x = RF(capsule + 0x148);
+    float y = RF(capsule + 0x14C);
+    float z = RF(capsule + 0x150);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return {};
+    if (fabsf(x) > 1e7f || fabsf(y) > 1e7f) return {};
+    if (fabsf(x) < 500 && fabsf(y) < 500) return {};
+    return {x, y, z};
+}
+
 void GameReader::UpdatePositions() {
     for (auto& p : players) {
         if (p.is_local) continue;
 
         uintptr_t use_pawn = p.pawn ? p.pawn : p.stale_pawn;
-        uintptr_t use_mesh = p.pawn ? p.mesh : p.stale_mesh;
         if (!use_pawn) continue;
 
+        Vec3 pos = {};
+
+        uintptr_t use_mesh = p.pawn ? p.mesh : p.stale_mesh;
         if (!use_mesh) {
             auto mit = mesh_cache.find(use_pawn);
             if (mit != mesh_cache.end()) use_mesh = mit->second;
         }
-
-        Vec3 pos = {};
-
         if (use_mesh)
-            pos = ReadPosition(use_mesh, base, this);
+            pos = ReadPosition(use_mesh);
 
         if (pos.x == 0 && pos.y == 0 && pos.z == 0) {
             uintptr_t comp = R64(use_pawn + off::PAWN_CAPSULE);
             if (IsValid(comp))
-                pos = ReadPosition(comp, base, this);
+                pos = ReadPosition(comp);
         }
 
-        if (pos.x != 0 || pos.y != 0 || pos.z != 0)
-            p.position = pos;
+        if (pos.x != 0 || pos.y != 0 || pos.z != 0) {
+            p.position.x = pos.x;
+            p.position.y = pos.y;
+            if (fabsf(pos.z) < 50000.0f)
+                p.position.z = pos.z;
+        }
     }
 }
 
 // ── Bones ──
 
 void GameReader::UpdateBones(PlayerData& p) {
+    static int bone_diag = 0;
+    bool do_diag = (bone_diag < 10);
+    std::unordered_map<int, Vec3> new_bones;
     uintptr_t mesh = p.mesh ? p.mesh : p.stale_mesh;
-    if (!mesh) return;
+    if (!mesh) {
+        if (do_diag) Log("  BONE %s: no mesh", p.name.c_str());
+        return;
+    }
 
     uint8_t ctw_data[48];
-    if (!ReadBytes(mesh + off::CTW_OFFSET, ctw_data, 48)) return;
+    if (!ReadBytes(mesh + off::CTW_OFFSET, ctw_data, 48)) {
+        if (do_diag) Log("  BONE %s: CTW read failed", p.name.c_str());
+        return;
+    }
     float qr[4];
     memcpy(qr, ctw_data, 16);
     float rn = sqrtf(qr[0]*qr[0] + qr[1]*qr[1] + qr[2]*qr[2] + qr[3]*qr[3]);
@@ -552,11 +793,28 @@ void GameReader::UpdateBones(PlayerData& p) {
     for (int buf_idx = 0; buf_idx < 2; buf_idx++) {
         uint32_t buf_off = buf_idx == 0 ? off::BONE_BUF_A : off::BONE_BUF_B;
         uintptr_t buf_ptr = R64(mesh + buf_off);
-        if (buf_ptr < 0x10000 || buf_ptr > 0x800000000000) continue;
+        if (buf_ptr < 0x10000 || buf_ptr > 0x800000000000) {
+            if (do_diag) Log("  BONE %s: buf%d ptr=0x%llx INVALID", p.name.c_str(), buf_idx, buf_ptr);
+            continue;
+        }
 
         constexpr int RAW_SIZE = off::MAX_BONES * off::BONE_STRIDE;
         uint8_t raw[RAW_SIZE];
-        if (!ReadBytes(buf_ptr, raw, RAW_SIZE)) continue;
+        if (!ReadBytes(buf_ptr, raw, RAW_SIZE)) {
+            if (do_diag) Log("  BONE %s: buf%d read FAILED ptr=0x%llx", p.name.c_str(), buf_idx, buf_ptr);
+            continue;
+        }
+
+        if (do_diag) {
+            int nonzero = 0;
+            for (int i = 0; i < RAW_SIZE; i++) if (raw[i] != 0) nonzero++;
+            float b1_qx, b1_px, b1_py;
+            memcpy(&b1_qx, raw + off::BONE_STRIDE, 4);
+            memcpy(&b1_px, raw + off::BONE_STRIDE + 16, 4);
+            memcpy(&b1_py, raw + off::BONE_STRIDE + 20, 4);
+            Log("  BONE %s: buf%d ptr=0x%llx nonzero=%d/%d bone1_q0=%.3f bone1_xy=(%.1f,%.1f) rot_ok=%d rn=%.3f",
+                p.name.c_str(), buf_idx, buf_ptr, nonzero, RAW_SIZE, b1_qx, b1_px, b1_py, has_rot?1:0, rn);
+        }
 
         bool need_tea = false;
         for (int probe : {1, 4, 31}) {
@@ -613,7 +871,6 @@ void GameReader::UpdateBones(PlayerData& p) {
             }
         }
 
-        std::unordered_map<int, Vec3> new_bones;
         for (int i = 0; i < off::MAX_BONES; i++) {
             int o = i * off::BONE_STRIDE;
             float br[4];
@@ -651,10 +908,18 @@ void GameReader::UpdateBones(PlayerData& p) {
 
             new_bones[i] = {w.x + origin.x, w.y + origin.y, w.z + origin.z};
         }
+        if (do_diag) Log("  BONE %s: buf%d got %d bones", p.name.c_str(), buf_idx, (int)new_bones.size());
         if (new_bones.size() >= 3) {
             p.bones = std::move(new_bones);
+            if (do_diag) bone_diag++;
             return;
         }
+        new_bones.clear();
+    }
+
+    if (do_diag) {
+        Log("  BONE %s: FAILED all buffers, old_bones=%d", p.name.c_str(), (int)p.bones.size());
+        bone_diag++;
     }
 }
 
@@ -662,11 +927,10 @@ void GameReader::UpdateBones(PlayerData& p) {
 
 void GameReader::UpdateVitals() {
     for (auto& p : players) {
-        uintptr_t use_pawn = p.pawn ? p.pawn : p.stale_pawn;
-        if (!use_pawn) continue;
+        if (!p.pawn) continue;
 
         // Health (tagged pointers — mask high bits)
-        uintptr_t hc = R64(use_pawn + off::PAWN_HEALTH) & 0xFFFFFFFFFFFFULL;
+        uintptr_t hc = R64(p.pawn + off::PAWN_HEALTH) & 0xFFFFFFFFFFFFULL;
         if (IsValid(hc)) {
             uintptr_t hs = R64(hc + off::HEALTH_SET) & 0xFFFFFFFFFFFFULL;
             if (IsValid(hs)) {
@@ -681,7 +945,7 @@ void GameReader::UpdateVitals() {
         if (p.hp_max <= 0) p.hp_max = 100;
 
         // Dead / extracted
-        p.is_dead = R8(use_pawn + off::DEAD_FIELD) != 0;
+        p.is_dead = R8(p.pawn + off::DEAD_FIELD) != 0;
         if (p.ps) {
             uint8_t exit_state = R8(p.ps + off::EXIT_STATE_FIELD);
             p.is_extracted = (exit_state >= 1 && exit_state <= 5 && exit_state == off::ESCAPED_VALUE);
@@ -724,11 +988,10 @@ int GameReader::TierFromItemId(uint64_t item_id) {
 
 void GameReader::UpdateEquipment() {
     for (auto& p : players) {
-        uintptr_t use_pawn = p.pawn ? p.pawn : p.stale_pawn;
-        if (!use_pawn) continue;
+        if (!p.pawn) continue;
 
         // Armor tiers (tagged pointer for equipment component)
-        uintptr_t ec_raw = R64(use_pawn + off::PAWN_EQUIPMENT);
+        uintptr_t ec_raw = R64(p.pawn + off::PAWN_EQUIPMENT);
         uintptr_t ec = ec_raw & 0xFFFFFFFFFFFFULL;
         if (IsValid(ec)) {
             p.helmet_tier = p.vest_tier = p.backpack_tier = 0;
@@ -759,7 +1022,7 @@ void GameReader::UpdateEquipment() {
 
         // Current weapon
         p.weapon_type.clear();
-        uintptr_t weapon = R64(use_pawn + off::PAWN_WEAPON);
+        uintptr_t weapon = R64(p.pawn + off::PAWN_WEAPON);
         if (IsUObject(weapon)) {
             std::string cn = ClassName(weapon);
             if (cn.find("WeaponModular") != std::string::npos) {
@@ -787,23 +1050,45 @@ void GameReader::UpdateEquipment() {
 
 void GameReader::Update() {
     float now = Now();
+    static uint32_t frame_num = 0;
+    frame_num++;
 
-    if (!gs || !IsUObject(gs) || now - last_full_scan > 10.0f) {
+    float scan_interval = gs ? 10.0f : 3.0f;
+    if (now - last_full_scan >= scan_interval) {
         FullScan();
-        if (!gs || !IsUObject(local_pc)) return;
-    } else {
-        WalkChain();
+        return;
+    }
+    if (!gs || !IsUObject(gs)) return;
+
+    WalkChain();
+    UpdateCamera();
+
+    static float last_refresh = 0;
+    if (now - last_refresh > 1.0f) {
         RefreshPlayers();
+        last_refresh = now;
     }
 
-    UpdateCamera();
     UpdatePositions();
 
-    for (auto& p : players)
-        if (!p.is_local && (p.mesh || p.stale_mesh)) UpdateBones(p);
+    for (auto& p : players) {
+        if (p.is_local) continue;
+        if (p.is_dead || p.is_extracted) continue;
+        if (p.position.x == 0 && p.position.y == 0 && p.position.z == 0) continue;
+        if (!p.mesh && !p.stale_mesh) continue;
+        float dx = p.position.x - cam_pos.x;
+        float dy = p.position.y - cam_pos.y;
+        float dist_sq = dx * dx + dy * dy;
+        if (dist_sq > 60000.0f * 60000.0f) continue;
+        if (dist_sq > 30000.0f * 30000.0f && (frame_num % 3) != 0) continue;
+        UpdateBones(p);
+    }
 
-    UpdateVitals();
-    if (now - last_equip > 3.0f) {
+    if (now - last_vitals > 1.0f) {
+        UpdateVitals();
+        last_vitals = now;
+    }
+    if (now - last_equip > 5.0f) {
         UpdateEquipment();
         last_equip = now;
     }
@@ -816,20 +1101,6 @@ void GameReader::Update() {
         auto it = persistent_players.find(p.ps);
         if (it == persistent_players.end()) continue;
         auto& pp = it->second;
-        bool had_bones = pp.bones.size() >= 3;
-        bool has_bones = p.bones.size() >= 3;
-        bool was_dead = pp.is_dead;
-        bool pos_ok = (p.position.x != 0 || p.position.y != 0 || p.position.z != 0);
-        if (had_bones && !has_bones)
-            Log("DIAG: bones lost ps=%p pawn=%p mesh=%p", (void*)p.ps, (void*)p.pawn, (void*)p.mesh);
-        if (!was_dead && p.is_dead && p.hp_cur > 1.0f)
-            Log("DIAG: false death ps=%p hp=%.0f", (void*)p.ps, p.hp_cur);
-        if (pp.position.x != 0 && !pos_ok)
-            Log("DIAG: pos lost ps=%p pawn=%p", (void*)p.ps, (void*)p.pawn);
-        if (pos_ok)
-            pp.position = p.position;
-        if (has_bones)
-            pp.bones = p.bones;
         pp.hp_cur = p.hp_cur;
         pp.hp_max = p.hp_max;
         if (p.is_dead && p.hp_cur <= 1.0f)
@@ -843,6 +1114,13 @@ void GameReader::Update() {
         if (p.backpack_tier)        pp.backpack_tier = p.backpack_tier;
         if (!p.weapon_type.empty()) pp.weapon_type = p.weapon_type;
         if (!p.operator_name.empty()) pp.operator_name = p.operator_name;
+        bool pos_ok = (p.position.x != 0 || p.position.y != 0 || p.position.z != 0);
+        if (pos_ok)
+            pp.position = p.position;
+        if (p.bones.size() >= 3)
+            pp.bones = p.bones;
+        pp.stale_pawn = p.stale_pawn;
+        pp.stale_mesh = p.stale_mesh;
     }
 
     for (auto& p : players) {

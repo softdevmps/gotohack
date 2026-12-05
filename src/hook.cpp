@@ -4,20 +4,17 @@
 #include "esp.h"
 #include "menu.h"
 #include "game.h"
+#include "aimbot.h"
 #include "log.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
-#include <dwmapi.h>
-#include <dcomp.h>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
-#pragma comment(lib, "dwmapi.lib")
-#pragma comment(lib, "dcomp.lib")
 
 // ── Globals ──
 
@@ -31,6 +28,7 @@ static bool                g_ready       = false;
 static GameReader          g_game;
 static ESPRenderer*        g_esp         = nullptr;
 static MenuRenderer        g_menu;
+static Aimbot              g_aimbot;
 
 // ── Hook state ──
 
@@ -51,11 +49,6 @@ static ID3D11Device*         g_overlayDev  = nullptr;
 static IDXGISwapChain*       g_overlaySC   = nullptr;
 static ID2D1RenderTarget*    g_overlayRT   = nullptr;
 
-// DirectComposition (required for per-pixel alpha on Win11)
-static IDCompositionDevice*  g_compDev     = nullptr;
-static IDCompositionTarget*  g_compTarget  = nullptr;
-static IDCompositionVisual*  g_compVisual  = nullptr;
-
 // VMT swap state
 static IDXGISwapChain*     g_swapChain    = nullptr;
 static void**              g_origVtable   = nullptr;
@@ -69,6 +62,7 @@ IDWriteFactory*    GetDWriteFactory() { return g_dwFactory; }
 float GetScreenW() { return g_screenW; }
 float GetScreenH() { return g_screenH; }
 bool  HookReady()  { return g_ready; }
+Aimbot* GetAimbot() { return &g_aimbot; }
 
 // ── Overlay window init (for D3D12 games) ──
 
@@ -91,18 +85,14 @@ static bool InitOverlay(IDXGISwapChain* pGameSwapChain) {
     int h = rc.bottom - rc.top;
     Log("InitOverlay: game=%p %dx%d", g_gameHwnd, w, h);
 
-    auto OverlayProc = [](HWND hw, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
-        if (msg == WM_NCHITTEST) return HTTRANSPARENT;
-        return DefWindowProcW(hw, msg, wp, lp);
-    };
     WNDCLASSEXW wc = {sizeof(wc)};
-    wc.lpfnWndProc = OverlayProc;
+    wc.lpfnWndProc = DefWindowProcW;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.lpszClassName = L"MSCTFIME";
     RegisterClassExW(&wc);
 
     g_overlayHwnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
         L"MSCTFIME", L"",
         WS_POPUP,
         rc.left, rc.top, w, h,
@@ -113,80 +103,33 @@ static bool InitOverlay(IDXGISwapChain* pGameSwapChain) {
         return false;
     }
 
+    SetLayeredWindowAttributes(g_overlayHwnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
     ShowWindow(g_overlayHwnd, SW_SHOWNOACTIVATE);
+
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    sd.BufferCount = 1;
+    sd.BufferDesc.Width = w;
+    sd.BufferDesc.Height = h;
+    sd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = g_overlayHwnd;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
     ID3D11DeviceContext* tmpCtx = nullptr;
     D3D_FEATURE_LEVEL fl;
-    HRESULT hr = D3D11CreateDevice(
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         nullptr, 0, D3D11_SDK_VERSION,
-        &g_overlayDev, &fl, &tmpCtx);
+        &sd, &g_overlaySC, &g_overlayDev, &fl, &tmpCtx);
     if (tmpCtx) tmpCtx->Release();
 
-    if (FAILED(hr) || !g_overlayDev) {
-        Log("InitOverlay: D3D11CreateDevice failed hr=0x%08X", hr);
+    if (FAILED(hr)) {
+        Log("InitOverlay: D3D11 failed hr=0x%08X", hr);
         DestroyWindow(g_overlayHwnd);
         g_overlayHwnd = nullptr;
-        return false;
-    }
-
-    IDXGIDevice* dxgiDev = nullptr;
-    g_overlayDev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDev);
-
-    // DirectComposition for per-pixel alpha on Win11
-    hr = DCompositionCreateDevice(dxgiDev, __uuidof(IDCompositionDevice), (void**)&g_compDev);
-    if (FAILED(hr) || !g_compDev) {
-        Log("InitOverlay: DCompositionCreateDevice failed hr=0x%08X", hr);
-        dxgiDev->Release();
-        g_overlayDev->Release(); g_overlayDev = nullptr;
-        DestroyWindow(g_overlayHwnd); g_overlayHwnd = nullptr;
-        return false;
-    }
-
-    hr = g_compDev->CreateTargetForHwnd(g_overlayHwnd, TRUE, &g_compTarget);
-    Log("InitOverlay: CreateTargetForHwnd hr=0x%08X", hr);
-
-    hr = g_compDev->CreateVisual(&g_compVisual);
-    Log("InitOverlay: CreateVisual hr=0x%08X", hr);
-
-    IDXGIAdapter* adapter = nullptr;
-    dxgiDev->GetAdapter(&adapter);
-    IDXGIFactory2* factory2 = nullptr;
-    adapter->GetParent(__uuidof(IDXGIFactory2), (void**)&factory2);
-    adapter->Release();
-    dxgiDev->Release();
-
-    DXGI_SWAP_CHAIN_DESC1 scd = {};
-    scd.Width = w;
-    scd.Height = h;
-    scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    scd.BufferCount = 2;
-    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scd.SampleDesc.Count = 1;
-    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-
-    IDXGISwapChain1* sc1 = nullptr;
-    hr = factory2->CreateSwapChainForComposition(g_overlayDev, &scd, nullptr, &sc1);
-    factory2->Release();
-
-    if (FAILED(hr) || !sc1) {
-        Log("InitOverlay: CreateSwapChainForComposition failed hr=0x%08X", hr);
-        g_overlayDev->Release(); g_overlayDev = nullptr;
-        DestroyWindow(g_overlayHwnd); g_overlayHwnd = nullptr;
-        return false;
-    }
-    sc1->QueryInterface(__uuidof(IDXGISwapChain), (void**)&g_overlaySC);
-
-    g_compVisual->SetContent(sc1);
-    g_compTarget->SetRoot(g_compVisual);
-    g_compDev->Commit();
-    sc1->Release();
-    Log("InitOverlay: DirectComposition committed");
-
-    if (!g_d2dFactory) {
-        Log("InitOverlay: g_d2dFactory is NULL (d2d1.dll not loaded?) — cannot create render target");
         return false;
     }
 
@@ -215,24 +158,10 @@ static bool InitOverlay(IDXGISwapChain* pGameSwapChain) {
 
 // ── Render frame (D3D12 path via overlay window) ──
 
-static bool g_overlayVisible = true;
-
 static void RenderFrameD3D12(IDXGISwapChain* pSwapChain) {
     static int diagCount = 0;
     bool diag = (diagCount < 5);
     if (!g_overlaySC || !g_overlayRT) return;
-
-    {
-        static bool endWasDown = false;
-        bool endDown = (GetAsyncKeyState(VK_END) & 0x8000) != 0;
-        if (endDown && !endWasDown) {
-            g_overlayVisible = !g_overlayVisible;
-            ShowWindow(g_overlayHwnd, g_overlayVisible ? SW_SHOWNOACTIVATE : SW_HIDE);
-            Log("END key: overlay %s", g_overlayVisible ? "shown" : "hidden");
-        }
-        endWasDown = endDown;
-        if (!g_overlayVisible) return;
-    }
 
     static int posUpdate = 0;
     if (posUpdate++ % 120 == 0 && g_gameHwnd) {
@@ -252,12 +181,13 @@ static void RenderFrameD3D12(IDXGISwapChain* pSwapChain) {
     g_screenH = sz.height;
 
     g_overlayRT->BeginDraw();
-    g_overlayRT->Clear(D2D1::ColorF(0, 0, 0, 0));
+    g_overlayRT->Clear(D2D1::ColorF(0, 0, 0, 1));
 
     g_rt = g_overlayRT;
     g_menu.HandleInput();
     g_game.Update();
-    if (g_esp) g_esp->Render(g_game);
+    g_aimbot.Update(g_game);
+    if (g_esp) g_esp->Render(g_game, g_aimbot);
     g_menu.Render(g_overlayRT);
     g_rt = nullptr;
 
@@ -318,8 +248,9 @@ static void RenderFrameD3D11(IDXGISwapChain* pSwapChain) {
     g_rt->BeginDraw();
     g_menu.HandleInput();
     g_game.Update();
+    g_aimbot.Update(g_game);
     int playerCount = (int)g_game.players.size();
-    if (g_esp) g_esp->Render(g_game);
+    if (g_esp) g_esp->Render(g_game, g_aimbot);
     g_menu.Render(g_rt);
     hr = g_rt->EndDraw();
 
@@ -343,26 +274,6 @@ static void RenderFrame(IDXGISwapChain* pSwapChain) {
 
 static bool g_initDone = false;
 
-static HRESULT SafeD2D1Create(ID2D1Factory** ppFactory) {
-    __try {
-        return D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, ppFactory);
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        Log("D2D1CreateFactory EXCEPTION 0x%08X", GetExceptionCode());
-        return E_FAIL;
-    }
-}
-
-static HRESULT SafeDWriteCreate(IDWriteFactory** ppFactory) {
-    __try {
-        return DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
-                    __uuidof(IDWriteFactory),
-                    reinterpret_cast<IUnknown**>(ppFactory));
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        Log("DWriteCreateFactory EXCEPTION 0x%08X", GetExceptionCode());
-        return E_FAIL;
-    }
-}
-
 static void InitOnce(IDXGISwapChain* pSwapChain) {
     if (g_initDone) return;
     g_initDone = true;
@@ -372,10 +283,12 @@ static void InitOnce(IDXGISwapChain* pSwapChain) {
     g_game.FullScan();
 
     Log("InitOnce: creating D2D1 factory");
-    HRESULT hr = SafeD2D1Create(&g_d2dFactory);
-    Log("InitOnce: D2D1CreateFactory hr=0x%08X factory=%p", hr, g_d2dFactory);
+    HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2dFactory);
+    Log("InitOnce: D2D1CreateFactory hr=0x%08X", hr);
 
-    hr = SafeDWriteCreate(&g_dwFactory);
+    hr = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+                        __uuidof(IDWriteFactory),
+                        reinterpret_cast<IUnknown**>(&g_dwFactory));
     Log("InitOnce: DWriteCreateFactory hr=0x%08X", hr);
 
     if (g_isD3D12) {
@@ -614,9 +527,6 @@ void HookRemove() {
     if (g_esp) { delete g_esp; g_esp = nullptr; }
     if (g_rt)        { g_rt->Release();         g_rt = nullptr; }
     if (g_overlayRT) { g_overlayRT->Release();  g_overlayRT = nullptr; }
-    if (g_compVisual) { g_compVisual->Release(); g_compVisual = nullptr; }
-    if (g_compTarget) { g_compTarget->Release(); g_compTarget = nullptr; }
-    if (g_compDev)    { g_compDev->Release();    g_compDev = nullptr; }
     if (g_overlaySC) { g_overlaySC->Release();  g_overlaySC = nullptr; }
     if (g_overlayDev){ g_overlayDev->Release();  g_overlayDev = nullptr; }
     if (g_overlayHwnd){ DestroyWindow(g_overlayHwnd); g_overlayHwnd = nullptr; }

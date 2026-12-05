@@ -4,13 +4,7 @@
 inline HANDLE g_logHandle = INVALID_HANDLE_VALUE;
 
 inline void LogInit() {
-    char path[MAX_PATH];
-    if (GetEnvironmentVariableA("USERPROFILE", path, MAX_PATH)) {
-        strcat_s(path, "\\Desktop\\esp_inject.log");
-    } else {
-        strcpy_s(path, "C:\\Users\\Mauri\\Desktop\\esp_inject.log");
-    }
-    g_logHandle = CreateFileA(path,
+    g_logHandle = CreateFileA("C:\\Users\\Puky\\Desktop\\esp_inject.log",
         GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 }

@@ -5,10 +5,10 @@ namespace off {
 
 constexpr const char* MODULE_NAME = "DeltaForceClient-Win64-Shipping.exe";
 
-// ── Core ──
-constexpr uintptr_t FNAMEPOOL          = 0x1f0d1e80;
-constexpr uintptr_t GOBJECTS           = 0x1f0fa638;
-constexpr uint32_t  GOBJECTS_STRIDE    = 0x20;
+// ── Core (Dec 2026 update) ──
+constexpr uintptr_t FNAMEPOOL          = 0x1f0d6f40;
+constexpr uintptr_t GOBJECTS           = 0x1f0ff3e8;
+constexpr uint32_t  GOBJECTS_STRIDE    = 0x18;
 constexpr uint32_t  GOBJECTS_COUNT     = 0x8;
 constexpr uint32_t  UOBJECT_CLASS      = 0x8;
 constexpr uint32_t  UOBJECT_OUTER      = 0x10;
@@ -29,6 +29,10 @@ constexpr uint32_t  PC_TO_PS           = 0x378;
 constexpr uint32_t  PC_TO_PAWN         = 0x3a0;
 constexpr uint32_t  PAWN_TO_PS         = 0x390;
 constexpr uint32_t  GS_PLAYERARRAY     = 0x388;
+
+// ── Level-based traversal (Dec 2026 — gameplay actors hidden from GObjects) ──
+constexpr uint32_t  ACTOR_LEVEL        = 0x050;
+constexpr uint32_t  LEVEL_ACTORS       = 0x1F0;
 constexpr uint32_t  PS_NAME            = 0x388;
 constexpr uint32_t  PS_NAME2           = 0x478;
 constexpr uint32_t  PS_TEAM            = 0x66c;
@@ -42,7 +46,7 @@ constexpr uint32_t  PS_PAWN_SCAN_END   = 0x600;
 // ── Position (TEA encryption) ──
 constexpr uint32_t  WORLD_VECTOR       = 0x220;
 constexpr uint32_t  WORLD_DESCRIPTOR   = 0x240;
-constexpr uintptr_t MANAGER_RVA        = 0x1eb5f100;
+constexpr uintptr_t MANAGER_RVA        = 0x1eb641c0;
 constexpr uint32_t  CONTEXT_TYPE       = 0xc;
 constexpr uint32_t  CONTEXT_HEADER     = 0x10;
 constexpr uint32_t  CONTEXT_TABLE_SLOT = 0x8;
